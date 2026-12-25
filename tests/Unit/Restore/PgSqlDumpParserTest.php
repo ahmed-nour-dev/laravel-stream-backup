@@ -250,4 +250,89 @@ SQL;
             $this->assertStringContainsString('CACHE 1', $sql);
         }
     }
+
+    public function test_index_attach_goes_to_the_parent_index_table_in_its_own_section(): void
+    {
+        $blocks = $this->parse($this->partitionedIndexDump());
+
+        $attach = 'ALTER INDEX app.ev_pkey ATTACH PARTITION app.ev25_pkey;';
+        $quoted = 'ALTER INDEX app."ev at" ATTACH PARTITION app.ev25_at_idx;';
+
+        $parent = $blocks['app.ev'];
+        $marker = strpos($parent, PgSqlDumpParser::INDEX_ATTACH_MARKER);
+        $this->assertNotFalse($marker);
+        $this->assertGreaterThan(strpos($parent, 'ADD CONSTRAINT ev_pkey'), $marker);
+        $this->assertGreaterThan($marker, strpos($parent, $attach));
+        $this->assertGreaterThan($marker, strpos($parent, $quoted));
+        $this->assertStringNotContainsString('ALTER INDEX', $blocks['app.ev25']);
+    }
+
+    public function test_index_attach_is_left_out_when_the_parent_is_not_restored(): void
+    {
+        $blocks = $this->parse($this->partitionedIndexDump(), ['app.ev25']);
+
+        $this->assertStringContainsString('ADD CONSTRAINT ev25_pkey', $blocks['app.ev25']);
+        $this->assertStringNotContainsString('ALTER INDEX', $blocks['app.ev25']);
+    }
+
+    public function test_index_attach_marker_always_precedes_the_foreign_keys_marker(): void
+    {
+        // PgSqlRestorer counts markers, so a table without partitions needs it too.
+        $posts = $this->parse($this->pgDump())['sbr_pg_posts'];
+
+        $attach = strpos($posts, PgSqlDumpParser::INDEX_ATTACH_MARKER);
+        $this->assertNotFalse($attach);
+        $this->assertGreaterThan($attach, strpos($posts, PgSqlDumpParser::FOREIGN_KEYS_MARKER));
+    }
+
+    private function partitionedIndexDump(): string
+    {
+        return <<<'SQL'
+-- Name: ev; Type: TABLE; Schema: app; Owner: postgres
+
+CREATE TABLE app.ev (
+    id integer NOT NULL,
+    at date NOT NULL
+)
+PARTITION BY RANGE (at);
+
+-- Name: ev25; Type: TABLE; Schema: app; Owner: postgres
+
+CREATE TABLE app.ev25 (
+    id integer NOT NULL,
+    at date NOT NULL
+);
+
+-- Name: ev25; Type: TABLE ATTACH; Schema: app; Owner: postgres
+
+ALTER TABLE ONLY app.ev ATTACH PARTITION app.ev25 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+
+-- Name: ev ev_pkey; Type: CONSTRAINT; Schema: app; Owner: postgres
+
+ALTER TABLE ONLY app.ev
+    ADD CONSTRAINT ev_pkey PRIMARY KEY (id, at);
+
+-- Name: ev25 ev25_pkey; Type: CONSTRAINT; Schema: app; Owner: postgres
+
+ALTER TABLE ONLY app.ev25
+    ADD CONSTRAINT ev25_pkey PRIMARY KEY (id, at);
+
+-- Name: ev at; Type: INDEX; Schema: app; Owner: postgres
+
+CREATE INDEX "ev at" ON ONLY app.ev USING btree (at);
+
+-- Name: ev25_at_idx; Type: INDEX; Schema: app; Owner: postgres
+
+CREATE INDEX ev25_at_idx ON app.ev25 USING btree (at);
+
+-- Name: ev25_at_idx; Type: INDEX ATTACH; Schema: app; Owner: postgres
+
+ALTER INDEX app."ev at" ATTACH PARTITION app.ev25_at_idx;
+
+-- Name: ev25_pkey; Type: INDEX ATTACH; Schema: app; Owner: postgres
+
+ALTER INDEX app.ev_pkey ATTACH PARTITION app.ev25_pkey;
+
+SQL;
+    }
 }

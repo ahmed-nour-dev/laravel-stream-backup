@@ -25,7 +25,7 @@ final class PostgreSQLRestoreIntegrationTest extends TestCase
     use BuildsIntegrationBackups;
     use BuildsPgDumpFixtures;
 
-    private const TABLES = ['sbr_pg_posts', 'sbr_pg_users', 'sbr_pg_other', 'sbr_pg_ident', 'sbr_pg_events', 'sbr_pg_events_2025', 'sbr_pg_events_2026', 'sbr_pg_base', 'sbr_pg_child'];
+    private const TABLES = ['sbr_pg_posts', 'sbr_pg_users', 'sbr_pg_other', 'sbr_pg_ident', 'sbr_pg_events', 'sbr_pg_events_2025', 'sbr_pg_events_2026', 'sbr_pg_base', 'sbr_pg_child', 'sbr_pg_a_ref', 'sbr_pg_log', 'sbr_pg_log_2025', 'sbr_pg_log_2025_h1'];
 
     protected function setUp(): void
     {
@@ -309,6 +309,53 @@ final class PostgreSQLRestoreIntegrationTest extends TestCase
 
         self::assertEqualsCanonicalizing(['sbr_pg_users', 'sbr_pg_posts'], $result->tablesRestored);
         self::assertSame([1, 2], $this->eventIds());
+    }
+
+    public function test_real_pg_dump_of_partitioned_indexes_round_trips(): void
+    {
+        if (! $this->binaryAvailable('pg_dump')) {
+            self::markTestSkipped('pg_dump is not available on PATH.');
+        }
+
+        // Two partition levels, a quoted index name, and a referencing table
+        // that sorts first, so its foreign key would run before the attaches
+        // if they were not in a stage of their own.
+        $db = $this->db();
+        $db->statement('CREATE TABLE sbr_pg_log (id integer, at date, note text, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)');
+        $db->statement("CREATE TABLE sbr_pg_log_2025 PARTITION OF sbr_pg_log FOR VALUES FROM ('2025-01-01') TO ('2026-01-01') PARTITION BY RANGE (at)");
+        $db->statement("CREATE TABLE sbr_pg_log_2025_h1 PARTITION OF sbr_pg_log_2025 FOR VALUES FROM ('2025-01-01') TO ('2025-07-01')");
+        $db->statement('CREATE INDEX "sbr pg log note" ON sbr_pg_log (note)');
+        $db->statement('CREATE TABLE sbr_pg_a_ref (id integer, at date, FOREIGN KEY (id, at) REFERENCES sbr_pg_log (id, at))');
+        $db->insert("INSERT INTO sbr_pg_log VALUES (1, '2025-02-01', 'a')");
+        $db->insert("INSERT INTO sbr_pg_a_ref VALUES (1, '2025-02-01')");
+
+        $stream = $this->app->make(DumperFactory::class)->make('pgsql')->dump(new BackupContext(
+            tenantId:       null,
+            databaseName:   (string) env('STREAM_BACKUP_TEST_PGSQL_DATABASE'),
+            connectionName: 'pgsql_test',
+            disk:           'unused',
+            driver:         'pgsql',
+        ));
+        $dump = $this->drain($stream);
+        $stream->close();
+
+        $indexes = fn (): array => array_map(static fn ($row) => (array) $row, $db->select(
+            'SELECT i.indexrelid::regclass::text AS name, i.indisvalid AS valid, h.inhparent::regclass::text AS parent '
+            . 'FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid '
+            . "WHERE i.indrelid::regclass::text LIKE 'sbr_pg_log%' ORDER BY 1"
+        ));
+        $before = $indexes();
+        self::assertCount(6, $before);
+
+        $this->restore($dump, ['sbr_pg_a_ref', 'sbr_pg_log', 'sbr_pg_log_2025', 'sbr_pg_log_2025_h1'], true);
+
+        self::assertSame($before, $indexes());
+        self::assertNotContains(false, array_column($indexes(), 'valid'));
+
+        // Needs a valid unique index on the partitioned parent.
+        $db->insert("INSERT INTO sbr_pg_log VALUES (1, '2025-02-01', 'b') ON CONFLICT (id, at) DO NOTHING");
+        self::assertSame(['a'], $db->table('sbr_pg_log')->pluck('note')->all());
+        self::assertSame(1, $db->table('sbr_pg_a_ref')->count());
     }
 
     private function assertPartitionGuardRefuses(callable $restore, string $expected): void

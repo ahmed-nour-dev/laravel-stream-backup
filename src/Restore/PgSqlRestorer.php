@@ -23,8 +23,9 @@ use Illuminate\Support\Facades\Log;
  *
  * ORDERING: stage 1 replays every table's pre-data part (CREATE TABLE,
  * sequences, defaults, data); stage 2 adds primary/unique keys, indexes and
- * triggers; stage 3 adds foreign keys, which need the parents' keys from
- * stage 2. Each stage finishes for all tables before the next begins, so no
+ * triggers; stage 3 attaches partition indexes to the parent's index, which
+ * makes the parent's index valid; stage 4 adds foreign keys, which need the
+ * referenced tables' valid keys from stages 2 and 3. Each stage finishes for all tables before the next begins, so no
  * dependency ordering is needed and cyclic foreign keys work.
  *
  * LOADING DATA: COPY ... FROM stdin cannot go through PDO::exec(). Rows are
@@ -81,9 +82,10 @@ final class PgSqlRestorer implements DumpRestorer
                     )));
                 }
 
-                // Three stages, each across ALL tables before the next starts:
+                // Four stages, each across ALL tables before the next starts:
                 // tables + data, then primary/unique keys, indexes and
-                // triggers, then foreign keys (which need the parents' keys).
+                // triggers, then partition index attachments, then foreign
+                // keys (which need the referenced tables' valid keys).
                 /** @var array<string, int> $resume stream offset where the next stage continues */
                 $resume = [];
 
@@ -97,7 +99,7 @@ final class PgSqlRestorer implements DumpRestorer
                     }
                 }
 
-                for ($stage = 2; $stage <= 3 && $resume !== []; $stage++) {
+                for ($stage = 2; $stage <= 4 && $resume !== []; $stage++) {
                     foreach ($resume as $table => $offset) {
                         $current = $table;
                         fseek($tableBlocks[$table], $offset);
@@ -160,7 +162,10 @@ final class PgSqlRestorer implements DumpRestorer
             if ($reader->isIdle()) {
                 $text = rtrim($line, "\r\n");
 
-                if ($text === PgSqlDumpParser::POST_DATA_MARKER || $text === PgSqlDumpParser::FOREIGN_KEYS_MARKER) {
+                if ($text === PgSqlDumpParser::POST_DATA_MARKER
+                    || $text === PgSqlDumpParser::INDEX_ATTACH_MARKER
+                    || $text === PgSqlDumpParser::FOREIGN_KEYS_MARKER
+                ) {
                     return [$rows, (int) ftell($stream)];
                 }
 
