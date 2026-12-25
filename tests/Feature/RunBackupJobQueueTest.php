@@ -115,6 +115,7 @@ final class RunBackupJobQueueTest extends TestCase
             // expected
         }
 
+        self::assertFalse(Cache::has($this->lockKey($context) . ':expires_at'));
         self::assertTrue(Cache::lock($this->lockKey($context), 1)->get());
         self::assertSame(0, $this->app->make(BackupSemaphore::class)->active());
     }

@@ -90,6 +90,11 @@ class RunBackupJob implements ShouldQueue
         $lockKey = 'stream_backup:run_lock:' . $this->context->attemptGroupId;
         $lockTtl = max($maxRuntime + 300, (int) $config->get('stream-backup.queue.slot_ttl', 21600));
         $runLock = $cache->lock($lockKey, $lockTtl);
+        $releaseRunLock = static function () use ($cache, $lockKey, $runLock): void {
+            // Before the lock: once it is free, another worker may store its own.
+            $cache->forget($lockKey . ':expires_at');
+            $runLock->release();
+        };
 
         if (! $runLock->get()) {
             // The holder is either still running or was killed without
@@ -113,14 +118,14 @@ class RunBackupJob implements ShouldQueue
         } catch (LockTimeoutException) {
             $token = null; // Mutex contention: treat it like a busy slot.
         } catch (\Throwable $e) {
-            $runLock->release();
+            $releaseRunLock();
             throw $e;
         }
 
         if ($token === null) {
             // Re-queue with a delay instead of burning a retry. A new dispatch
             // doesn't inherit this job's routing, so it has to be set again.
-            $runLock->release();
+            $releaseRunLock();
             static::dispatch($this->context)
                 ->onConnection($this->connection ?? $config->get('stream-backup.queue.connection', 'redis'))
                 ->onQueue($this->queue ?? $config->get('stream-backup.queue.queue', 'backups'))
@@ -317,7 +322,7 @@ class RunBackupJob implements ShouldQueue
             throw $e;
         } finally {
             $semaphore->release($token);
-            $runLock->release();
+            $releaseRunLock();
         }
     }
 }
