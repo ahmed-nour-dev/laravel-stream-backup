@@ -37,14 +37,15 @@ use Illuminate\Support\Facades\Log;
  *    while decompressed SQL is read from stdout — same pattern as the
  *    backup pipeline.
  *
- * 3. No full decompressed dump ever exists in one place. Each chunk read
- *    from the decompressor's stdout is fed directly into the SqlDumpParser
- *    as it arrives — the parser routes lines into bounded per-table
- *    php://temp buffers on the fly, also collecting FK [parent, child]
- *    edges declared in each CREATE TABLE statement (getForeignKeys()) so a
- *    table newly introduced by this backup still orders after a parent it
- *    references. There is no intermediate buffer holding the whole
- *    decompressed dump, on disk or in memory.
+ * 3. Memory is bounded, temporary disk is not. Each chunk read from the
+ *    decompressor's stdout is fed directly into the dump parser as it
+ *    arrives. The parser routes lines into per-table php://temp buffers
+ *    that spill to disk past 2 MB, and also collects the dump's FK
+ *    [parent, child] edges (getForeignKeys()) so a table newly introduced
+ *    by this backup still orders after a parent it references. Every
+ *    restored table's buffer stays open until parsing ends (see 4), so peak
+ *    temporary disk is about the uncompressed size of the restored tables:
+ *    for a full restore, the whole decompressed dump.
  *
  * 4. No SQL runs until the whole stream has been decrypted, decompressed
  *    and parsed. A backup that is truncated, tampered with or fails
@@ -110,9 +111,10 @@ final class RestorePipeline
         try {
             // 5. Pipe the decrypted stream into the decompressor's stdin,
             //    while simultaneously feeding decompressed SQL, chunk by
-            //    chunk, straight into the SqlDumpParser. The parser routes
-            //    each line into a bounded per-table buffer as it arrives —
-            //    the full decompressed dump never accumulates anywhere.
+            //    chunk, straight into the dump parser. The parser routes
+            //    each line into a per-table buffer that spills to disk, and
+            //    keeps all of them until finish(): memory stays bounded, but
+            //    a full restore puts the whole decompressed dump on disk.
             if ($onProgress) {
                 $onProgress(RestoreStatus::Parsing);
             }

@@ -37,6 +37,11 @@ use Illuminate\Support\Facades\Log;
  * crossing the restore set (a restored table referenced by, or referencing, a
  * table that is not being restored) aborts the restore before anything is
  * touched, as in the MySQL restorer.
+ *
+ * PARTITION BOUNDARY GUARD: the same check runs on pg_inherits. DROP TABLE on
+ * a partitioned table drops its partitions without CASCADE, so a partition
+ * that is not being restored would be lost; and a partition restored without
+ * its parent would come back as a standalone table.
  */
 final class PgSqlRestorer implements DumpRestorer
 {
@@ -60,6 +65,7 @@ final class PgSqlRestorer implements DumpRestorer
 
         try {
             $this->assertNoForeignKeyBoundaryViolations($db, $tables, $dumpFkEdges);
+            $this->assertNoInheritanceBoundaryViolations($db, $tables);
 
             $db->beginTransaction();
 
@@ -311,6 +317,70 @@ final class PgSqlRestorer implements DumpRestorer
             . 'JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace '
             . 'JOIN pg_class p ON p.oid = k.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace '
             . "WHERE k.contype = 'f'",
+            [],
+            false,
+        );
+
+        $edges = [];
+        foreach ($rows as $row) {
+            $edges[] = [
+                PgSqlIdentifier::tableKey((string) $row->parent_schema, (string) $row->parent),
+                PgSqlIdentifier::tableKey((string) $row->child_schema, (string) $row->child),
+            ];
+        }
+
+        return $edges;
+    }
+
+    /**
+     * Only the target's live edges matter: the danger is what DROP TABLE does
+     * to partitions that exist there now, not what the dump declares.
+     *
+     * @param string[] $tables
+     */
+    private function assertNoInheritanceBoundaryViolations(Connection $db, array $tables): void
+    {
+        if ($tables === []) {
+            return;
+        }
+
+        // The check is a pure set-boundary test on [parent, child] pairs.
+        $violations = TableRestorer::findForeignKeyBoundaryViolations($tables, $this->liveInheritanceEdges($db), []);
+
+        if ($violations === []) {
+            return;
+        }
+
+        $set   = array_flip($tables);
+        $lines = [];
+        foreach ($violations as [$parent, $child]) {
+            $lines[] = isset($set[$parent])
+                ? "`{$child}` (not restored) is a partition or child table of `{$parent}` (restored)"
+                : "`{$child}` (restored) is a partition or child table of `{$parent}` (not restored)";
+        }
+
+        throw new RestoreFailedException(sprintf(
+            'Restore aborted: the restored tables have a partition or inheritance relationship crossing the restore boundary: %s. '
+            . 'Continuing could drop partitions that are not being restored, or detach restored ones from their parent. '
+            . 'Restore the parent together with all of its partitions. If a partition is not in the backup, detach it first '
+            . '(ALTER TABLE ... DETACH PARTITION, or NO INHERIT for an inherited table) and attach it again after the restore.',
+            implode('; ', $lines),
+        ));
+    }
+
+    /**
+     * @return array<int, array{0: string, 1: string}> live [parent, child] edges
+     */
+    private function liveInheritanceEdges(Connection $db): array
+    {
+        // pg_inherits also links partitioned indexes; relkind keeps tables only
+        // (r: table, p: partitioned table, f: foreign table).
+        $rows = $db->select(
+            'SELECT pn.nspname AS parent_schema, p.relname AS parent, cn.nspname AS child_schema, c.relname AS child '
+            . 'FROM pg_inherits i '
+            . 'JOIN pg_class p ON p.oid = i.inhparent JOIN pg_namespace pn ON pn.oid = p.relnamespace '
+            . 'JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace '
+            . "WHERE c.relkind IN ('r', 'p', 'f')",
             [],
             false,
         );
