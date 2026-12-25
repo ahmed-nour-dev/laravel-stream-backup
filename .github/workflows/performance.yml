@@ -46,6 +46,11 @@ jobs:
             ${{ runner.os }}-performance-php-8.3-
 
       - name: Install dependencies
+        # Laravel 10 and 11 have security advisories with no fixed release, and
+        # Composer won't install affected versions by default. This only
+        # affects CI, not apps that require the package.
+        env:
+          COMPOSER_POLICY_ADVISORIES_BLOCK: '0'
         run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
 
       - name: Execute performance tests
