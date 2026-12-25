@@ -78,6 +78,30 @@ use Illuminate\Support\Facades\Log;
  * shadow is renamed back. A shadow that is instead dropped (clean success)
  * simply takes its temp-named constraints with it — no restoration needed.
  *
+ * TRIGGERS (own shadow vs. own fresh table)
+ * -----------------------------------------
+ * Trigger names are unique per schema too, and a RENAME TABLE carries a
+ * table's triggers along, so the dump's CREATE TRIGGER would fail with error
+ * 1359 against the shadow's copy. Triggers cannot be renamed, so
+ * `detachTriggers()` saves each definition and drops the trigger before the
+ * table is renamed aside, and a rollback recreates them once every table is
+ * back under its own name.
+ *
+ * SESSION STATE
+ * -------------
+ * mysqldump's header sets the session state its data depends on, but the
+ * parser only keeps table sections. The restore therefore sets it itself:
+ * NO_AUTO_VALUE_ON_ZERO as the only sql_mode (a row with id 0 keeps its id,
+ * zero-date defaults are accepted) and the header's time zone, if it had one
+ * (TIMESTAMP values are dumped in UTC). Both are put back afterwards.
+ *
+ * VIEWS, ROUTINES AND EVENTS
+ * --------------------------
+ * These arrive in one block (SqlDumpParser::POST_TABLES_KEY) that runs after
+ * every table, because a view needs all of its tables to exist. If that block
+ * fails, the tables are rolled back but the views, routines and events it had
+ * already replaced are not.
+ *
  * SELECTIVE RESTORE FK-BOUNDARY GUARD
  * ------------------------------------
  * A selective restore of a table that is an FK parent of a table NOT
@@ -109,15 +133,17 @@ use Illuminate\Support\Facades\Log;
  * Execution flow:
  *   1. Fail fast if any stale `_sbr_*` shadows exist (a previous crashed
  *      restore) — never silently destroy what could be an original.
- *   2. Disable FK checks (SET FOREIGN_KEY_CHECKS = 0).
+ *   2. Disable FK checks (SET FOREIGN_KEY_CHECKS = 0) and set the session
+ *      sql_mode and time zone the dump expects.
  *   3. Reorder the table blocks parents-first (FK dependency sort) so every
  *      FK parent is renamed-aside + recreated before any child referencing it.
- *   4. For each table (in dependency order): rename original aside (if
- *      atomic_restore + exists), then execute its dump block via executeBuffer().
+ *   4. For each table (in dependency order): detach its triggers and rename
+ *      the original aside (if atomic_restore + exists), then execute its dump
+ *      block via executeBuffer(). Then run the views/routines/events block.
  *   5. On clean success: drop the renamed-aside originals.
  *      On incomplete success (skipped > 0): retain shadows + warn.
  *   6. On any Throwable: rollbackShadows(), then re-throw.
- *   7. finally: re-enable FK checks + close buffers.
+ *   7. finally: restore the session state, re-enable FK checks + close buffers.
  */
 final class TableRestorer implements DumpRestorer
 {
@@ -151,6 +177,17 @@ final class TableRestorer implements DumpRestorer
      */
     private array $detachedForeignKeys = [];
 
+    /**
+     * Map of real table name => the triggers dropped from it by
+     * detachTriggers(), in the order they must be recreated on rollback.
+     *
+     * @var array<string, array<int, array{name: string, statement: string, sqlMode: string, collation: string}>>
+     */
+    private array $detachedTriggers = [];
+
+    /** Session time zone to load the dump in; null leaves the connection's own. */
+    private ?string $dumpTimeZone = null;
+
     public function __construct(Config $config)
     {
         $this->definerStripper = new DefinerStripper();
@@ -162,9 +199,30 @@ final class TableRestorer implements DumpRestorer
     }
 
     /**
+     * A copy of this restorer that loads the dump in the given session time
+     * zone (see SqlDumpParser::dumpTimeZone()). Null leaves the connection's
+     * time zone alone, which is right for a --skip-tz-utc dump.
+     *
+     * @throws \InvalidArgumentException If the value can't be a time zone; it
+     *                                   ends up inside a SQL statement.
+     */
+    public function withDumpTimeZone(?string $timeZone): self
+    {
+        if ($timeZone !== null && preg_match('/\A[A-Za-z0-9_+:\/\-]+\z/', $timeZone) !== 1) {
+            throw new \InvalidArgumentException("Invalid dump time zone: '{$timeZone}'.");
+        }
+
+        $restorer = clone $this;
+        $restorer->dumpTimeZone = $timeZone;
+
+        return $restorer;
+    }
+
+    /**
      * Restore the given table blocks into the target database.
      *
-     * @param array<string, resource>              $tableBlocks Map of table_name => php://temp stream
+     * @param array<string, resource>              $tableBlocks Map of table_name => php://temp stream,
+     *                                              plus an optional SqlDumpParser::POST_TABLES_KEY block
      * @param string                                $connection  Laravel DB connection name
      * @param array<int, array{0: string, 1: string}> $dumpFkEdges FK [parent, child] edges parsed
      *                                              directly out of the dump's own CREATE TABLE
@@ -196,6 +254,12 @@ final class TableRestorer implements DumpRestorer
         $this->skippedCount = 0;
         $this->shadows      = [];
         $this->detachedForeignKeys = [];
+        $this->detachedTriggers    = [];
+        $sessionStateSaved = false;
+        $runningPostTables = false;
+
+        $postTablesBuffer = $tableBlocks[SqlDumpParser::POST_TABLES_KEY] ?? null;
+        unset($tableBlocks[SqlDumpParser::POST_TABLES_KEY]);
 
         /** @var array<string, bool> $processed table => hadOriginalRenamedAside */
         $processed = [];
@@ -221,6 +285,13 @@ final class TableRestorer implements DumpRestorer
             $this->execSql($db, 'SET FOREIGN_KEY_CHECKS = 0');
             Log::info('[Restore] Disabled foreign key checks.');
 
+            $this->execSql($db, 'SET @sbr_tz = @@SESSION.time_zone, @sbr_mode = @@SESSION.sql_mode');
+            $sessionStateSaved = true;
+            $this->execSql($db, "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
+            if ($this->dumpTimeZone !== null) {
+                $this->execSql($db, "SET SESSION time_zone = '{$this->dumpTimeZone}'");
+            }
+
             // Restore FK parents before children: mysqldump emits tables
             // alphabetically, which does not match FK-dependency order. If a
             // child is recreated before its parent is renamed aside, the
@@ -234,6 +305,10 @@ final class TableRestorer implements DumpRestorer
 
                 $hadOriginal = false;
                 if ($this->shadowTables && $this->tableExists($db, $tableName)) {
+                    // Not in $processed yet: if this or the rename fails, the
+                    // original is still under its own name and must not be
+                    // dropped. rollbackShadows() recreates its triggers.
+                    $this->detachTriggers($db, $tableName);
                     $this->renameAside($db, $tableName);
                     $hadOriginal = true;
 
@@ -256,6 +331,14 @@ final class TableRestorer implements DumpRestorer
                 Log::info("[Restore] Table `{$tableName}` restored ({$rowsForTable} rows affected).");
             }
 
+            if ($postTablesBuffer !== null) {
+                $currentTable = null;
+                $runningPostTables = true;
+                Log::info('[Restore] Restoring views, routines and events...');
+                $totalRows += $this->executeBuffer($db, $postTablesBuffer, 'views/routines/events');
+                $runningPostTables = false;
+            }
+
             // Success: the renamed-aside originals are now superseded by the
             // freshly-restored tables. Drop them — UNLESS the restore is known
             // to be incomplete (skipped statements), in which case retain the
@@ -271,6 +354,8 @@ final class TableRestorer implements DumpRestorer
                     '[Restore] Restore completed with ' . $this->skippedCount
                     . ' skipped statement(s); retaining rollback shadow tables '
                     . 'for manual inspection: ' . implode(', ', $retained)
+                    . ($this->detachedTriggers === [] ? '' : '. Their triggers were dropped; '
+                        . 'the definitions are in the "Detached trigger" log entries.')
                 );
             } else {
                 $this->dropShadows($db, $processed);
@@ -286,12 +371,24 @@ final class TableRestorer implements DumpRestorer
                 throw $e;
             }
 
-            $message = $currentTable !== null
-                ? "Restore failed on table `{$currentTable}`: {$e->getMessage()}"
-                : "Restore failed: {$e->getMessage()}";
+            $message = match (true) {
+                $runningPostTables     => "Restore failed on views, routines and events: {$e->getMessage()}",
+                $currentTable !== null => "Restore failed on table `{$currentTable}`: {$e->getMessage()}",
+                default                => "Restore failed: {$e->getMessage()}",
+            };
 
             throw new RestoreFailedException($message, 0, $e);
         } finally {
+            // Only once saved: the variables are NULL before that, and MySQL
+            // rejects NULL here with error 1231.
+            if ($sessionStateSaved) {
+                try {
+                    $this->execSql($db, 'SET SESSION time_zone = @sbr_tz, SESSION sql_mode = @sbr_mode');
+                } catch (\Throwable) {
+                    Log::warning('[Restore] Failed to restore the session time zone and sql_mode.');
+                }
+            }
+
             try {
                 $this->execSql($db, 'SET FOREIGN_KEY_CHECKS = 1');
                 Log::info('[Restore] Re-enabled foreign key checks.');
@@ -304,6 +401,9 @@ final class TableRestorer implements DumpRestorer
                 if (is_resource($buffer)) {
                     @fclose($buffer);
                 }
+            }
+            if (is_resource($postTablesBuffer)) {
+                @fclose($postTablesBuffer);
             }
         }
 
@@ -496,6 +596,112 @@ final class TableRestorer implements DumpRestorer
         $this->execSql($db, "RENAME TABLE `{$table}` TO `{$shadow}`");
 
         $this->shadows[$table] = $shadow;
+    }
+
+    /**
+     * Save and drop the triggers of a table that is about to be renamed
+     * aside. See the class docblock's "TRIGGERS" section.
+     *
+     * Every definition is read before anything is dropped, and logged, so it
+     * can still be recovered by hand if the process dies mid-restore.
+     */
+    private function detachTriggers(ConnectionInterface $db, string $table): void
+    {
+        // ACTION_ORDER: SHOW CREATE TRIGGER does not report FOLLOWS/PRECEDES,
+        // so the recreation order is what preserves the firing order.
+        $rows = $db->select(
+            'SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS '
+            . 'WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = ? '
+            . 'ORDER BY ACTION_ORDER, TRIGGER_NAME',
+            [$table],
+            false,
+        );
+
+        $triggers = [];
+
+        foreach ($rows as $row) {
+            $name    = self::rowString($row, 'name');
+            $created = $db->selectOne('SHOW CREATE TRIGGER ' . self::quoteIdentifier($name), [], false);
+
+            $trigger = [
+                'name'      => $name,
+                'statement' => self::rowString($created, 'SQL Original Statement'),
+                'sqlMode'   => self::rowString($created, 'sql_mode'),
+                'collation' => self::rowString($created, 'collation_connection'),
+            ];
+
+            if ($trigger['statement'] === '') {
+                throw new RestoreFailedException(
+                    "Could not read the definition of trigger `{$name}` on table `{$table}`, "
+                    . 'so it could not be recreated if the restore had to roll back.'
+                );
+            }
+
+            $triggers[] = $trigger;
+        }
+
+        foreach ($triggers as $trigger) {
+            Log::info("[Restore] Detached trigger `{$trigger['name']}` from `{$table}`.", $trigger);
+            $this->execSql($db, 'DROP TRIGGER IF EXISTS ' . self::quoteIdentifier($trigger['name']));
+            $this->detachedTriggers[$table][] = $trigger;
+        }
+    }
+
+    /**
+     * Recreate the triggers dropped by detachTriggers(), under the sql_mode
+     * and collation they were created with. Best-effort per trigger.
+     *
+     * character_set_client is deliberately left alone: SHOW CREATE TRIGGER
+     * returned the text in this connection's character set, so declaring the
+     * trigger's original one (e.g. latin1) would garble non-ASCII literals.
+     * MySQL moves character_set_connection along with collation_connection.
+     */
+    private function reattachTriggers(ConnectionInterface $db): void
+    {
+        foreach ($this->detachedTriggers as $table => $triggers) {
+            foreach ($triggers as $trigger) {
+                try {
+                    $this->execSql($db, 'SET @sbr_trigger_mode = @@SESSION.sql_mode, @sbr_trigger_collation = @@SESSION.collation_connection');
+                    try {
+                        if ($trigger['collation'] !== '') {
+                            $this->execSql($db, "SET SESSION collation_connection = '{$trigger['collation']}'");
+                        }
+                        $this->execSql($db, "SET SESSION sql_mode = '{$trigger['sqlMode']}'");
+                        $this->createTrigger($db, $trigger['statement']);
+                    } finally {
+                        $this->execSql($db, 'SET SESSION sql_mode = @sbr_trigger_mode, SESSION collation_connection = @sbr_trigger_collation');
+                    }
+                } catch (\Throwable $triggerError) {
+                    Log::error(
+                        "[Restore] Rollback could not recreate trigger `{$trigger['name']}` on `{$table}`: "
+                        . $triggerError->getMessage(),
+                        $trigger,
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Create a trigger with its original definer. If the restore user may not
+     * do that (error 1227) and strip_definers is on, create it without one.
+     */
+    private function createTrigger(ConnectionInterface $db, string $statement): void
+    {
+        try {
+            $this->execSql($db, $statement);
+        } catch (\Throwable $e) {
+            if (! $this->stripDefiners || MySqlErrorExtractor::code($e) !== 1227) {
+                throw $e;
+            }
+
+            $this->execSql($db, $this->definerStripper->stripDefiner($statement));
+        }
+    }
+
+    private static function quoteIdentifier(string $name): string
+    {
+        return '`' . str_replace('`', '``', $name) . '`';
     }
 
     /**
@@ -707,7 +913,9 @@ final class TableRestorer implements DumpRestorer
      * partially-created new table and (if it had an original) rename the
      * shadow back to the real name. Processed in reverse order to respect FK
      * dependencies where possible. Each step is best-effort so one failure
-     * does not prevent restoring the next original.
+     * does not prevent restoring the next original. Triggers come last: the
+     * dump may define a trigger of the same name on a different table, which
+     * is only gone once every new table has been dropped.
      *
      * @param array<string, bool> $processed
      */
@@ -740,6 +948,8 @@ final class TableRestorer implements DumpRestorer
                 );
             }
         }
+
+        $this->reattachTriggers($db);
     }
 
     /**
