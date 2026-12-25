@@ -23,7 +23,12 @@ final class BackupPathBuilder
         ?CarbonImmutable $at = null,
         string $extension = 'sql.gz',
     ): string {
-        $at ??= CarbonImmutable::now('UTC');
+        // The name ends in "Z", so the time must be in UTC.
+        $at = ($at ?? CarbonImmutable::now())->utc();
+
+        // A SQLite "database name" is a file path. A leading slash would put
+        // "//" in the key, which Laravel's S3 disk collapses when deleting.
+        $database = ltrim($context->databaseName, '/');
 
         $tenantSegment = $context->tenantId === null || $context->tenantId === ''
             ? '_global'
@@ -32,11 +37,11 @@ final class BackupPathBuilder
         return sprintf(
             '%s/%s/%s/%s/%s/%s-%sZ.%s',
             $tenantSegment,
-            $context->databaseName,
+            $database,
             $at->format('Y'),
             $at->format('m'),
             $at->format('d'),
-            $context->databaseName,
+            $database,
             $at->format('Ymd\THis'),
             $extension,
         );

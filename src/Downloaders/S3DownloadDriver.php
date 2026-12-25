@@ -24,6 +24,14 @@ final class S3DownloadDriver implements DownloadDriver
         private readonly string $bucket,
     ) {}
 
+    /**
+     * A copy of this driver that reads from another bucket.
+     */
+    public function withBucket(string $bucket): self
+    {
+        return new self($this->s3, $bucket);
+    }
+
     public function assertExists(string $path): void
     {
         if ($path === '') {

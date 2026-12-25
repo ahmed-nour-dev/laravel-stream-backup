@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Ahmednour\StreamBackup\Tests\Unit;
 
+use Ahmednour\StreamBackup\Pipelines\RestorePipeline;
+use Ahmednour\StreamBackup\Exceptions\BackupFileNotFoundException;
+use Ahmednour\StreamBackup\DTOs\RestoreContext;
 use Ahmednour\StreamBackup\Contracts\BackupStream;
 use Ahmednour\StreamBackup\Contracts\EncryptionDriver;
 use Ahmednour\StreamBackup\Contracts\VerifiesMagicBytes;
@@ -644,5 +647,62 @@ final class BackupVerifierTest extends TestCase
     {
         @unlink($dir . '/test.sql.gz');
         @rmdir($dir);
+    }
+
+    public function test_the_checksum_is_read_from_the_bucket_of_the_backups_own_disk(): void
+    {
+        $body    = "\x1f\x8bdata";
+        $buckets = [];
+        $s3 = $this->createMock(S3ClientInterface::class);
+        $s3->method('__call')->willReturnCallback(function (string $name, array $args) use ($body, &$buckets): array {
+            $buckets[] = $args[0]['Bucket'];
+
+            return $name === 'headObject'
+                ? ['ContentLength' => strlen($body)]
+                : ['Body' => isset($args[0]['Range']) ? substr($body, 0, 2) : \GuzzleHttp\Psr7\Utils::streamFor($body)];
+        });
+        $this->app->instance(S3ClientInterface::class, $s3);
+        $this->app['config']->set('stream-backup.destination.driver', 's3');
+        $this->app['config']->set('stream-backup.default_disk', 's3');
+        $this->app['config']->set('stream-backup.full_checksum_verification', true);
+        $this->app['config']->set('filesystems.disks.tenant_s3', ['driver' => 's3', 'bucket' => 'tenant-bucket']);
+
+        $this->app->make(BackupVerifier::class)->verify(new Backup([
+            'disk'              => 'tenant_s3',
+            'path'              => 'db/x.sql.gz',
+            'size'              => strlen($body),
+            'checksum'          => hash('sha256', $body),
+            'encryption_driver' => 'none',
+        ]));
+
+        self::assertSame(['tenant-bucket'], array_values(array_unique($buckets)));
+    }
+
+    public function test_a_restore_reads_from_the_bucket_of_the_backups_own_disk(): void
+    {
+        $buckets = [];
+        $s3 = $this->createMock(S3ClientInterface::class);
+        $s3->method('__call')->willReturnCallback(function (string $name, array $args) use (&$buckets): never {
+            $buckets[] = $args[0]['Bucket'];
+
+            throw new \RuntimeException('Stop here.');
+        });
+        $this->app->instance(S3ClientInterface::class, $s3);
+        $this->app['config']->set('stream-backup.destination.driver', 's3');
+        $this->app['config']->set('stream-backup.default_disk', 's3');
+        $this->app['config']->set('filesystems.disks.tenant_s3', ['driver' => 's3', 'bucket' => 'tenant-bucket']);
+        $this->app['config']->set('database.connections.target', ['driver' => 'mysql']);
+
+        try {
+            $this->app->make(RestorePipeline::class)->run(
+                new RestoreContext(1, [], 'target', 'db', 'tenant_s3'),
+                new Backup(['disk' => 'tenant_s3', 'path' => 'db/x.sql.gz', 'dump_driver' => 'mysqldump']),
+            );
+            self::fail('Expected the restore to stop.');
+        } catch (BackupFileNotFoundException) {
+            // From the mock above.
+        }
+
+        self::assertSame(['tenant-bucket'], $buckets);
     }
 }

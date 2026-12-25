@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ahmednour\StreamBackup\Tests\Feature;
 
+use Ahmednour\StreamBackup\Events\BackupSuccessful;
 use Ahmednour\StreamBackup\DTOs\BackupContext;
 use Ahmednour\StreamBackup\Dumpers\AbstractProcessDumper;
 use Ahmednour\StreamBackup\Dumpers\DumperFactory;
@@ -297,6 +298,51 @@ final class RunBackupJobIdempotencyTest extends TestCase
             $backup->status,
             'A backup updated moments ago looks like a live worker still writing to it, not a crash — must not be touched yet.',
         );
+    }
+
+    private function runSuccessfulBackup(string $connection = 'testing'): Backup
+    {
+        $this->app['config']->set('filesystems.disks.local_test.root', $this->root);
+        $this->app->make(DumperFactory::class)->extend(
+            'fake-idempotency-ok',
+            fn () => new AlwaysSucceedsDumper($this->app->make(BinaryLocator::class), $this->app->make('config'), new IdempotencyAttemptCounter()),
+        );
+
+        $context = new BackupContext(
+            tenantId:       null,
+            databaseName:   'app',
+            connectionName: $connection,
+            disk:           'local_test',
+            driver:         'fake-idempotency-ok',
+        );
+        $this->app->call([new RunBackupJob($context), 'handle']);
+
+        return Backup::where('attempt_group_id', $context->attemptGroupId)->firstOrFail();
+    }
+
+    public function test_two_databases_with_the_same_name_do_not_overwrite_each_other(): void
+    {
+        CarbonImmutable::setTestNow('2026-01-01 00:00:00');
+
+        try {
+            $first  = $this->runSuccessfulBackup('server_a');
+            $second = $this->runSuccessfulBackup('server_b');
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+
+        self::assertNotSame($first->path, $second->path);
+        self::assertFileExists($this->root . '/' . $first->path);
+        self::assertFileExists($this->root . '/' . $second->path);
+    }
+
+    public function test_a_failing_success_listener_does_not_turn_the_backup_into_a_failure(): void
+    {
+        $this->app['events']->listen(BackupSuccessful::class, static function (): void {
+            throw new \RuntimeException('Slack is down');
+        });
+
+        self::assertSame(BackupStatus::Completed, $this->runSuccessfulBackup()->status);
     }
 }
 

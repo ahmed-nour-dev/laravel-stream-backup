@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ahmednour\StreamBackup\Tests\Feature;
 
+use Aws\S3\S3ClientInterface;
 use Ahmednour\StreamBackup\Contracts\UploadDriver;
 use Ahmednour\StreamBackup\Enums\BackupStatus;
 use Ahmednour\StreamBackup\Events\BackupCleanupFailed;
@@ -320,5 +321,62 @@ final class BackupCleanupJobTest extends TestCase
             'permission denied'  => [true, 'NET_SFTP_STATUS_PERMISSION_DENIED: Permission denied'],
             'dropped connection' => [false, ''],
         ];
+    }
+
+    public function test_the_limit_applies_to_each_database_when_there_is_no_tenant_id(): void
+    {
+        $orders = $this->makeCompleted('orders/today.sql.gz', 0);
+        $users  = $this->makeCompleted('users/today.sql.gz', 0);
+        $old    = $this->makeCompleted('users/old.sql.gz', 1);
+        $orders->update(['connection_name' => 'orders', 'database_name' => 'orders']);
+        $users->update(['connection_name' => 'users', 'database_name' => 'users']);
+        $old->update(['connection_name' => 'users', 'database_name' => 'users']);
+
+        $this->runJob();
+
+        self::assertNotNull(Backup::find($orders->id));
+        self::assertNotNull(Backup::find($users->id));
+        self::assertNull(Backup::find($old->id));
+    }
+
+    public function test_a_local_backup_of_a_tenant_with_its_own_disk_is_deleted_from_where_it_was_written(): void
+    {
+        mkdir($this->root . '/tenant');
+        $this->app['config']->set('stream-backup.destination.driver', 'local');
+        $this->app['config']->set('stream-backup.default_disk', 'local_test');
+        $this->app['config']->set('filesystems.disks.tenant_disk', ['driver' => 'local', 'root' => $this->root . '/tenant']);
+
+        $this->makeCompleted('db/today.sql.gz', 0, 'tenant_disk');
+        $this->makeCompleted('db/old.sql.gz', 1, 'tenant_disk');
+
+        $this->runJob();
+
+        self::assertFileExists($this->root . '/db/today.sql.gz');
+        self::assertFileDoesNotExist($this->root . '/db/old.sql.gz');
+    }
+
+    public function test_an_s3_disk_with_a_root_still_deletes_the_key_that_was_uploaded(): void
+    {
+        $disk = Mockery::mock(Filesystem::class);
+        $disk->shouldReceive('delete')->once()->andReturn(true);
+        Storage::set('rooted', $disk);
+        $this->app['config']->set('filesystems.disks.rooted', ['driver' => 's3', 'bucket' => 'backups', 'root' => 'prod']);
+
+        $deleted = [];
+        $s3 = $this->createMock(S3ClientInterface::class);
+        $s3->method('__call')->willReturnCallback(function (string $name, array $args) use (&$deleted): array {
+            self::assertSame('deleteObject', $name);
+            $deleted[] = $args[0];
+
+            return [];
+        });
+        $this->app->instance(S3ClientInterface::class, $s3);
+
+        $this->makeCompleted('db/today.sql.gz', 0, 'rooted', writeFile: false);
+        $this->makeCompleted('db/old.sql.gz', 1, 'rooted', writeFile: false);
+
+        $this->runJob();
+
+        self::assertSame([['Bucket' => 'backups', 'Key' => 'db/old.sql.gz']], $deleted);
     }
 }

@@ -68,7 +68,7 @@ final class DumperFactory
         }
 
         return match ($driver) {
-            'mysql'  => $this->app->make(MySQLDumper::class),
+            'mysql', 'mariadb' => $this->app->make(MySQLDumper::class),
             'pgsql'  => $this->app->make(PostgreSQLDumper::class),
             'sqlite' => $this->app->make(SQLiteDumper::class),
             default  => throw new InvalidConfigException(

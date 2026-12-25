@@ -11,6 +11,7 @@ use Ahmednour\StreamBackup\Contracts\DumpParser;
 use Ahmednour\StreamBackup\Contracts\RestoreDriver;
 use Ahmednour\StreamBackup\DTOs\RestoreContext;
 use Ahmednour\StreamBackup\DTOs\RestoreResult;
+use Ahmednour\StreamBackup\Downloaders\S3DownloadDriver;
 use Ahmednour\StreamBackup\Encryption\EncryptionFactory;
 use Ahmednour\StreamBackup\Enums\RestoreStatus;
 use Ahmednour\StreamBackup\Exceptions\PipelineException;
@@ -83,7 +84,8 @@ final class RestorePipeline
         $restoreDriver = $this->resolveRestoreDriver($context, $backup);
 
         // 1. Verify the backup file exists on the configured storage.
-        $this->downloader->assertExists($backup->path ?? '');
+        $downloader = $this->downloaderFor($backup);
+        $downloader->assertExists($backup->path ?? '');
         Log::debug("[RestorePipeline] File exists on storage: {$backup->path}");
 
         // 2. Download the backup as a stream.
@@ -91,7 +93,7 @@ final class RestorePipeline
             $onProgress(RestoreStatus::Downloading);
         }
         Log::debug("[RestorePipeline] Requesting download stream...");
-        $downloadStream = $this->downloader->download($backup->path);
+        $downloadStream = $downloader->download($backup->path);
         Log::debug("[RestorePipeline] Download stream initialized.");
 
         // 3. Decrypt if the backup was encrypted.
@@ -168,6 +170,20 @@ final class RestorePipeline
             $this->killProcess($decompProc);
             throw $e instanceof PipelineException ? $e : new PipelineException($e->getMessage(), 0, $e);
         }
+    }
+
+    /**
+     * The upload goes to the bucket of the backup's own disk, which for a
+     * tenant with its own `disk` is not the default one.
+     */
+    private function downloaderFor(Backup $backup): DownloadDriver
+    {
+        $downloader = $this->downloader;
+        $bucket     = $this->config->get("filesystems.disks.{$backup->disk}.bucket");
+
+        return $downloader instanceof S3DownloadDriver && is_string($bucket) && $bucket !== ''
+            ? $downloader->withBucket($bucket)
+            : $downloader;
     }
 
     /**

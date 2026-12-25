@@ -6,6 +6,7 @@ namespace Ahmednour\StreamBackup\Support;
 
 use Ahmednour\StreamBackup\Contracts\DownloadDriver;
 use Ahmednour\StreamBackup\Contracts\VerifiesMagicBytes;
+use Ahmednour\StreamBackup\Downloaders\S3DownloadDriver;
 use Ahmednour\StreamBackup\Encryption\EncryptionFactory;
 use Ahmednour\StreamBackup\Exceptions\BackupVerificationException;
 use Ahmednour\StreamBackup\Models\Backup;
@@ -204,7 +205,7 @@ final class BackupVerifier
      */
     private function streamRemoteChecksum(Backup $backup, int $remoteSize): string
     {
-        $stream    = $this->container->make(DownloadDriver::class)->download((string) $backup->path);
+        $stream    = $this->downloaderFor($backup)->download((string) $backup->path);
         $chunkSize = (int) $this->config->get('stream-backup.read_chunk', 64 * 1024);
 
         $hash      = hash_init('sha256');
@@ -285,6 +286,20 @@ final class BackupVerifier
         }
 
         throw new \RuntimeException("Verification not supported for driver: {$driverName}");
+    }
+
+    /**
+     * The upload goes to the bucket of the backup's own disk, which for a
+     * tenant with its own `disk` is not the default one.
+     */
+    private function downloaderFor(Backup $backup): DownloadDriver
+    {
+        $downloader = $this->container->make(DownloadDriver::class);
+        $bucket     = $this->config->get("filesystems.disks.{$backup->disk}.bucket");
+
+        return $downloader instanceof S3DownloadDriver && is_string($bucket) && $bucket !== ''
+            ? $downloader->withBucket($bucket)
+            : $downloader;
     }
 
     private function bucket(Backup $backup): string
