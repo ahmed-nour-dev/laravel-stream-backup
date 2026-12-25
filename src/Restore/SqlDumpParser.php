@@ -22,9 +22,10 @@ use LogicException;
  * - O(1) memory per line — never loads the full dump into memory.
  * - Each extracted table block is written to a php://temp stream that
  *   auto-spills to disk after 2 MB, bounding RAM even for huge tables.
- * - Single pass through the stream: no seeking or re-reading. The full
- *   decompressed dump is never assembled anywhere, on disk or in memory —
- *   only the requested tables' own data is retained.
+ * - Single pass through the stream: no seeking or re-reading. Only the
+ *   requested tables' data is retained, but every table's buffer stays open
+ *   until finish(), so temporary disk use is about the uncompressed size of
+ *   those tables (the whole dump on a full restore).
  *
  * mysqldump boundary markers detected:
  *   -- Table structure for table `xxx`   ← start of DDL block
