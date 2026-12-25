@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Security fixes
+
+- **Local backups are no longer readable by other accounts on the server.** `LocalDiskUploader` never set permissions, so with a typical umask backup files were `0644` in `0755` directories, and any local account could read an unencrypted dump. Files are now `0600` and new directories `0700`, the defaults SFTP already uses. `destination.file_mode`, `directory_mode` and the `visibility` settings now apply to the local driver too.
+
+### Upgrade notes
+
+- Backups written before this release keep their old permissions. See "Local Backup Permissions" in the README for a one-line fix.
+- If another user on the server reads your local backups (a sync script, for example), set `destination.file_mode` and `destination.directory_mode`, such as `'0640'` and `'0750'`.
+
 ## v1.9.0 (2026-11-02)
 
 This release makes retention cleanup report its failures instead of skipping them silently. There are no new migrations and no changed config defaults. S3 users without `league/flysystem-aws-s3-v3` must install it (see the upgrade notes).

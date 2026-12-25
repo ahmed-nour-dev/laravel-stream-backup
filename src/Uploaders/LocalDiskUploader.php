@@ -13,8 +13,15 @@ use Ahmednour\StreamBackup\Uploaders\Sessions\WriteSession;
 
 final class LocalDiskUploader implements UploadDriver
 {
+    /**
+     * @param  int  $fileMode  chmod mode of every backup file (e.g. 0600).
+     * @param  int  $directoryMode  chmod mode of directories created on demand
+     *                              (e.g. 0700). Existing directories are left alone.
+     */
     public function __construct(
         private readonly string $root = '',
+        private readonly int $fileMode = 0600,
+        private readonly int $directoryMode = 0700,
     ) {}
 
     private function resolvePath(string $path): string
@@ -23,15 +30,29 @@ final class LocalDiskUploader implements UploadDriver
         return $this->root !== '' ? rtrim($this->root, '/') . '/' . $path : $path;
     }
 
+    private function ensureDirectoryExists(string $dir): void
+    {
+        if (is_dir($dir)) {
+            return;
+        }
+
+        // Clear the umask so $directoryMode applies exactly, to every level.
+        $umask = umask(0);
+
+        try {
+            mkdir($dir, $this->directoryMode, true);
+        } finally {
+            umask($umask);
+        }
+    }
+
     public function preflight(): void
     {
         $testPath = $this->resolvePath('.stream-backup-preflight-' . \Illuminate\Support\Str::random(16));
         $dir = dirname($testPath);
 
         try {
-            if (! is_dir($dir)) {
-                mkdir($dir, 0755, true);
-            }
+            $this->ensureDirectoryExists($dir);
 
             if (file_put_contents($testPath, 'pre-flight check') === false) {
                 throw new \RuntimeException('file_put_contents() returned false.');
@@ -46,19 +67,29 @@ final class LocalDiskUploader implements UploadDriver
     public function initiate(BackupMetadata $metadata): WriteSession
     {
         $fullPath = $this->resolvePath($metadata->path);
-        $dir = dirname($fullPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
+        $this->ensureDirectoryExists(dirname($fullPath));
 
         // Stage into a .part file so a worker killed mid-stream never leaves
         // a partial backup at the final path. 'wb' truncates a stale one.
         $partPath = $fullPath . '.part';
 
-        $handle = fopen($partPath, 'wb');
+        // Create the file owner-only from the start: with a plain fopen() + chmod(),
+        // another local account could open it in between and keep reading.
+        $umask = umask(0077);
+
+        try {
+            $handle = fopen($partPath, 'wb');
+        } finally {
+            umask($umask);
+        }
+
         if (! is_resource($handle)) {
             throw new PipelineException("Cannot open local path for writing: {$partPath}");
         }
+
+        // Also covers a .part left behind by an earlier attempt, which keeps its
+        // old mode. complete() renames the file, so the final path gets this mode.
+        @chmod($partPath, $this->fileMode);
 
         return new LocalWriteSession($handle, $fullPath, $partPath, $metadata);
     }

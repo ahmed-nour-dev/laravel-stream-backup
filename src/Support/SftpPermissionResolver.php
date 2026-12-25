@@ -7,8 +7,8 @@ namespace Ahmednour\StreamBackup\Support;
 use Ahmednour\StreamBackup\Exceptions\InvalidConfigException;
 
 /**
- * Resolves the `chmod` modes SftpChunkedUploader applies to uploaded files
- * and the directories it creates on demand.
+ * Resolves the `chmod` modes SftpChunkedUploader and LocalDiskUploader apply
+ * to backup files and the directories they create on demand.
  *
  * Two ways to configure this, in priority order:
  *
@@ -19,7 +19,7 @@ use Ahmednour\StreamBackup\Exceptions\InvalidConfigException;
  *   2. `visibility` / `directory_visibility` — kept for backwards
  *      compatibility. Despite the name, neither value makes anything
  *      reachable over the network: they only control which *local
- *      accounts on the SFTP server* may read/write the file.
+ *      accounts on the server that stores the backups* may read/write the file.
  *
  *        'private' => 0600 (files) / 0700 (directories) — owner-only.
  *        'public'  => 0644 (files) / 0755 (directories) — group/world

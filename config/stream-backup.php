@@ -27,7 +27,8 @@ return [
         'passphrase'  => env('STREAM_BACKUP_SFTP_PASSPHRASE'),
         'root'        => env('STREAM_BACKUP_SFTP_ROOT'),
 
-        // SFTP file/directory permissions — see SftpPermissionResolver and the
+        // File/directory permissions for the sftp AND local drivers (the env
+        // names say SFTP for historical reasons) — see SftpPermissionResolver and the
         // README's "SFTP File & Directory Permissions" section for the full
         // mapping and a migration note if you're upgrading from a version
         // that defaulted to `visibility: public`.

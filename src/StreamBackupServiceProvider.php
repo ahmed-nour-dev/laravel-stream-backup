@@ -202,7 +202,12 @@ class StreamBackupServiceProvider extends ServiceProvider
                 'local' => (function () use ($config): LocalDiskUploader {
                     $diskName = (string) $config->get('stream-backup.default_disk', 'local');
                     $root     = (string) $config->get("filesystems.disks.{$diskName}.root", storage_path('app/backups'));
-                    return new LocalDiskUploader($root);
+
+                    [$fileMode, $directoryMode] = SftpPermissionResolver::resolve(
+                        (array) $config->get('stream-backup.destination', [])
+                    );
+
+                    return new LocalDiskUploader($root, $fileMode, $directoryMode);
                 })(),
 
                 default => throw new InvalidConfigException(
