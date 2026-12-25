@@ -176,6 +176,16 @@ Both settings default to `private` — least-privilege by default. An invalid va
 
 **Migrating from an older version:** prior releases mapped `visibility: public` (the old default) to file mode `0700` — owner read/write/execute, no group/world access at all, despite the "public" label. That default was both confusingly named and stricter than typical "public" semantics. If your deployment relies on the old `public` file mode being `0700`, pin it explicitly with `STREAM_BACKUP_SFTP_FILE_MODE=0700`; otherwise the new default (`private` → `0600`) is at least as restrictive and requires no change.
 
+### Local Backup Permissions
+
+With `STREAM_BACKUP_DESTINATION_DRIVER=local`, `LocalDiskUploader` creates backup files as `0600` and any directory it has to create as `0700`, so other accounts on the server can't read them. The same `destination` settings as for SFTP override this, for example `'file_mode' => '0640'` and `'directory_mode' => '0750'` if a separate user collects the backups.
+
+Directories that already exist are left as they are, and so are backups written by v1.9.0 or earlier, which were usually world-readable (`0644`). Tighten those once, from inside your backup directory:
+
+```bash
+find . -type f -name '*.sql.gz*' -exec chmod 600 {} +
+```
+
 ## Usage
 
 ### Single database backup
@@ -472,10 +482,10 @@ Because that fallback re-reads the entire object, enabling this for large backup
 |---|---|---|
 | `default_disk` | `spaces` | Filesystem disk; must be S3-compatible when using S3 driver |
 | `destination.driver` | `s3` | `s3`, `sftp`, or `local` |
-| `destination.file_mode` | — | SFTP only: explicit octal `chmod` mode for uploaded files (e.g. `'0640'`). Overrides `visibility` when set — see [SFTP File & Directory Permissions](#sftp-file--directory-permissions) |
-| `destination.directory_mode` | — | SFTP only: explicit octal `chmod` mode for created directories (e.g. `'0750'`). Overrides `directory_visibility` when set |
-| `destination.visibility` | `private` | SFTP only, deprecated in favor of `file_mode`: `private` → `0600`, `public` → `0644`. Neither makes the file internet-accessible — see [SFTP File & Directory Permissions](#sftp-file--directory-permissions) |
-| `destination.directory_visibility` | `private` | SFTP only, deprecated in favor of `directory_mode`: `private` → `0700`, `public` → `0755` |
+| `destination.file_mode` | — | SFTP and local: explicit octal `chmod` mode for backup files (e.g. `'0640'`). Overrides `visibility` when set — see [SFTP File & Directory Permissions](#sftp-file--directory-permissions) |
+| `destination.directory_mode` | — | SFTP and local: explicit octal `chmod` mode for created directories (e.g. `'0750'`). Overrides `directory_visibility` when set |
+| `destination.visibility` | `private` | SFTP and local, deprecated in favor of `file_mode`: `private` → `0600`, `public` → `0644`. Neither makes the file internet-accessible — see [SFTP File & Directory Permissions](#sftp-file--directory-permissions) |
+| `destination.directory_visibility` | `private` | SFTP and local, deprecated in favor of `directory_mode`: `private` → `0700`, `public` → `0755` |
 | `dump.driver` | `auto` | `auto`, `mysql`, `pgsql`, `sqlite`, or custom |
 | `dump.drivers.mysql.binary` | `mysqldump` | Path/name of the mysqldump binary |
 | `dump.drivers.pgsql.binary` | `pg_dump` | Path/name of the pg_dump binary |
