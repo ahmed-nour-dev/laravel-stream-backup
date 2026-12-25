@@ -22,10 +22,10 @@ enum ReconciliationOutcome: string
     /** A remote object exists but its size doesn't match the recorded one (or is 0 bytes). */
     case SizeMismatch = 'size_mismatch';
 
-    /** A remote object exists with the right size but fails magic-byte verification. */
+    /** A remote object exists with the right size but is confirmed corrupt (magic bytes or checksum). */
     case VerificationFailed = 'verification_failed';
 
-    /** The remote object couldn't be inspected (network/auth error) — left untouched. */
+    /** The remote object couldn't be inspected or verified (network/auth/config error) — left untouched. */
     case InspectionFailed = 'inspection_failed';
 
     /**

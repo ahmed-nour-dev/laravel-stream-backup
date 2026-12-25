@@ -72,8 +72,11 @@ final class StreamPipeline
      *  cleanup runs and MaxRuntimeExceededException / IdleTimeoutExceededException
      *  is thrown. Defaults to one built from stream-backup.timeouts and
      *  $context->timeoutSeconds when not supplied.
+     * @param (\Closure(int, string): void)|null $beforeCommit Called with the
+     *  final size and SHA-256 once every byte is uploaded, just before the
+     *  upload is completed and replaces whatever is at the remote path.
      */
-    public function run(BackupContext $context, BackupMetadata $metadata, ?\Closure $cancellationRequested = null, ?TimeoutGuard $timeoutGuard = null): UploadResult
+    public function run(BackupContext $context, BackupMetadata $metadata, ?\Closure $cancellationRequested = null, ?TimeoutGuard $timeoutGuard = null, ?\Closure $beforeCommit = null): UploadResult
     {
         $readChunk = (int) $this->config->get('stream-backup.read_chunk', 64 * 1024);
         $partSize  = (int) $this->config->get('stream-backup.multipart.part_size', 32 * 1024 * 1024);
@@ -227,8 +230,12 @@ final class StreamPipeline
             $compressedStream->close(); // closes compressor stream and validates exit
             CompressionCompleted::dispatch($context);
 
+            if ($beforeCommit !== null) {
+                $beforeCommit($session->totalBytes(), $compressedStream->checksum());
+            }
+
             $result = $this->uploader->complete($session);
-            
+
             $duration = microtime(true) - $startedAt;
             $uploadResult = new UploadResult(
                 bucket:          $result->bucket,

@@ -9,6 +9,7 @@ use Ahmednour\StreamBackup\Enums\RetentionTier;
 use Ahmednour\StreamBackup\Events\BackupCleanupFailed;
 use Ahmednour\StreamBackup\Exceptions\CleanupFailedException;
 use Ahmednour\StreamBackup\Models\Backup;
+use Ahmednour\StreamBackup\Support\RemoteObjectDeleter;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -16,7 +17,6 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Storage;
 
 /**
  * Deletes completed backups that exceed the per-tier keep limit.
@@ -46,7 +46,7 @@ class BackupCleanupJob implements ShouldQueue
 
     private int $attempted = 0;
 
-    public function handle(Config $config): void
+    public function handle(Config $config, RemoteObjectDeleter $deleter): void
     {
         $this->failures   = [];
         $this->firstError = null;
@@ -66,7 +66,7 @@ class BackupCleanupJob implements ShouldQueue
                 ->pluck('tenant_id');
 
             foreach ($tenantIds as $tenantId) {
-                $this->pruneTierForTenant($tier, $tenantId, $limit);
+                $this->pruneTierForTenant($deleter, $tier, $tenantId, $limit);
             }
         }
 
@@ -75,7 +75,7 @@ class BackupCleanupJob implements ShouldQueue
         }
     }
 
-    private function pruneTierForTenant(RetentionTier $tier, ?string $tenantId, int $keep): void
+    private function pruneTierForTenant(RemoteObjectDeleter $deleter, RetentionTier $tier, ?string $tenantId, int $keep): void
     {
         $query = Backup::query()
             ->where('status', BackupStatus::Completed->value)
@@ -94,36 +94,15 @@ class BackupCleanupJob implements ShouldQueue
             if (is_string($backup->path) && $backup->path !== '') {
                 $this->attempted++;
 
-                $error = $this->deleteRemote($backup);
-                if ($error !== null) {
-                    $this->recordFailure($backup, $tier, $tenantId, $error);
+                try {
+                    $deleter->delete($backup);
+                } catch (\Throwable $e) {
+                    $this->recordFailure($backup, $tier, $tenantId, $e);
                     continue;
                 }
             }
 
             $backup->delete();
-        }
-    }
-
-    /**
-     * Returns null on success, or the reason the delete failed. A disk with
-     * `'throw' => false` reports failure by returning false instead of
-     * throwing, so both cases count as a failure.
-     */
-    private function deleteRemote(Backup $backup): ?\Throwable
-    {
-        try {
-            if (Storage::disk($backup->disk)->delete($backup->path) === false) {
-                return new \RuntimeException(sprintf(
-                    "Disk '%s' reported that '%s' could not be deleted.",
-                    (string) $backup->disk,
-                    $backup->path,
-                ));
-            }
-
-            return null;
-        } catch (\Throwable $e) {
-            return $e;
         }
     }
 

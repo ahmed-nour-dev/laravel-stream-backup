@@ -144,14 +144,19 @@ class RunBackupJob implements ShouldQueue
                 // A retry of an already-attempted logical backup: reset the
                 // transient state left by the previous (failed) attempt so
                 // the logical record reflects this fresh run, not the last
-                // one's failure.
+                // one's failure. `size` and `checksum` are kept on purpose:
+                // they describe the object the last attempt left at `path`,
+                // and without them BackupReconciler would accept a corrupt
+                // one if this attempt dies too. $beforeCommit below replaces
+                // them together with the object.
                 $backup->forceFill([
-                    'status'         => BackupStatus::Pending->value,
-                    'error_message'  => null,
-                    'finished_at'    => null,
-                    'duration'       => null,
-                    'upload_id'      => null,
-                    'parts_uploaded' => 0,
+                    'status'            => BackupStatus::Pending->value,
+                    'error_message'     => null,
+                    'finished_at'       => null,
+                    'duration'          => null,
+                    'upload_id'         => null,
+                    'upload_speed_mbps' => null,
+                    'parts_uploaded'    => 0,
                 ])->save();
             }
 
@@ -208,6 +213,9 @@ class RunBackupJob implements ShouldQueue
                     return $aborted;
                 },
                 timeoutGuard: $timeoutGuard,
+                beforeCommit: static function (int $size, string $checksum) use ($backup): void {
+                    $backup->forceFill(['size' => $size, 'checksum' => $checksum])->save();
+                },
             );
 
             if ($aborted) {

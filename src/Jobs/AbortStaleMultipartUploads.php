@@ -48,7 +48,9 @@ class AbortStaleMultipartUploads implements ShouldQueue
         Backup::query()
             ->where('status', BackupStatus::Uploading->value)
             ->whereNotNull('upload_id')
-            ->where('started_at', '<', $threshold)
+            // Every uploaded part touches updated_at. started_at is no use here:
+            // retries keep the first attempt's, and a long upload can be healthy.
+            ->where('updated_at', '<', $threshold)
             ->chunkById(50, function ($backups) use ($s3): void {
                 foreach ($backups as $backup) {
                     $this->abort($s3, $backup);
@@ -72,7 +74,12 @@ class AbortStaleMultipartUploads implements ShouldQueue
                 'error_message' => 'Aborted by stale multipart cleanup.',
             ])->save();
         } catch (\Throwable $e) {
-           
+            Log::warning('stream-backup: failed to abort stale multipart upload', [
+                'backup_id' => $backup->id,
+                'path'      => $backup->path,
+                'upload_id' => $backup->upload_id,
+                'error'     => $e->getMessage(),
+            ]);
         }
     }
 }

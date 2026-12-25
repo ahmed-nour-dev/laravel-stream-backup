@@ -43,7 +43,9 @@ use Ahmednour\StreamBackup\Support\BackupSemaphore;
 use Ahmednour\StreamBackup\Support\BackupVerifier;
 use Ahmednour\StreamBackup\Support\BinaryLocator;
 use Ahmednour\StreamBackup\Support\MySQLCredentialFile;
+use Ahmednour\StreamBackup\Support\RemoteObjectDeleter;
 use Ahmednour\StreamBackup\Support\RetentionClassifier;
+use Ahmednour\StreamBackup\Support\SftpConnectionFactory;
 use Ahmednour\StreamBackup\Support\SftpPermissionResolver;
 use Ahmednour\StreamBackup\Uploaders\LocalDiskUploader;
 use Ahmednour\StreamBackup\Uploaders\S3MultipartUploader;
@@ -104,6 +106,8 @@ class StreamBackupServiceProvider extends ServiceProvider
             ]);
         });
 
+        $this->app->singleton(SftpConnectionFactory::class);
+        $this->app->singleton(RemoteObjectDeleter::class);
         $this->app->singleton(BackupVerifier::class);
         $this->app->singleton(BackupReconciler::class);
 
@@ -179,42 +183,17 @@ class StreamBackupServiceProvider extends ServiceProvider
                     return new S3MultipartUploader($s3, $bucket);
                 })(),
 
-                'sftp' => (function () use ($config): SftpChunkedUploader {
-                    if (! class_exists(\phpseclib3\Net\SFTP::class)) {
-                        throw new InvalidConfigException(
-                            "stream-backup: SFTP driver requires phpseclib/phpseclib. "
-                            . 'Please run `composer require phpseclib/phpseclib`.'
-                        );
-                    }
+                'sftp' => (function () use ($app, $config): SftpChunkedUploader {
+                    $connections = $app->make(SftpConnectionFactory::class);
+                    $sftp        = $connections->connect();
 
-                    $cfg  = (array) $config->get('stream-backup.destination', []);
-                    $sftp = new \phpseclib3\Net\SFTP(
-                        $cfg['host'],
-                        (int) ($cfg['port'] ?? 22)
+                    [$fileMode, $directoryMode] = SftpPermissionResolver::resolve(
+                        (array) $config->get('stream-backup.destination', [])
                     );
-
-                    $authed = isset($cfg['private_key'])
-                        ? $sftp->login(
-                            $cfg['username'],
-                            \phpseclib3\Crypt\PublicKeyLoader::load(
-                                file_get_contents($cfg['private_key']),
-                                $cfg['passphrase'] ?? false
-                            )
-                        )
-                        : $sftp->login($cfg['username'], $cfg['password'] ?? '');
-
-                    if (! $authed) {
-                        throw new InvalidConfigException(
-                            "stream-backup: SFTP authentication failed for host [{$cfg['host']}]. "
-                            . 'Check destination.username and destination.password / private_key.'
-                        );
-                    }
-
-                    [$fileMode, $directoryMode] = SftpPermissionResolver::resolve($cfg);
 
                     return new SftpChunkedUploader(
                         $sftp,
-                        (string) ($cfg['root'] ?? ''),
+                        $connections->root(),
                         $fileMode,
                         $directoryMode
                     );
@@ -248,40 +227,13 @@ class StreamBackupServiceProvider extends ServiceProvider
                     return new S3DownloadDriver($s3, $bucket);
                 })(),
 
-                'sftp' => (function () use ($config): SftpDownloadDriver {
-                    if (! class_exists(\phpseclib3\Net\SFTP::class)) {
-                        throw new InvalidConfigException(
-                            "stream-backup: SFTP driver requires phpseclib/phpseclib. "
-                            . 'Please run `composer require phpseclib/phpseclib`.'
-                        );
-                    }
-
-                    $cfg  = (array) $config->get('stream-backup.destination', []);
-                    $sftp = new \phpseclib3\Net\SFTP(
-                        $cfg['host'],
-                        (int) ($cfg['port'] ?? 22)
-                    );
-
-                    $authed = isset($cfg['private_key'])
-                        ? $sftp->login(
-                            $cfg['username'],
-                            \phpseclib3\Crypt\PublicKeyLoader::load(
-                                file_get_contents($cfg['private_key']),
-                                $cfg['passphrase'] ?? false
-                            )
-                        )
-                        : $sftp->login($cfg['username'], $cfg['password'] ?? '');
-
-                    if (! $authed) {
-                        throw new InvalidConfigException(
-                            "stream-backup: SFTP authentication failed for host [{$cfg['host']}]. "
-                            . 'Check destination.username and destination.password / private_key.'
-                        );
-                    }
+                'sftp' => (function () use ($app): SftpDownloadDriver {
+                    $connections = $app->make(SftpConnectionFactory::class);
+                    $sftp        = $connections->connect();
 
                     return new SftpDownloadDriver(
                         $sftp,
-                        (string) ($cfg['root'] ?? '')
+                        $connections->root()
                     );
                 })(),
 

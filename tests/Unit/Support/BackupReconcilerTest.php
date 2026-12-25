@@ -8,7 +8,7 @@ use Ahmednour\StreamBackup\Enums\BackupStatus;
 use Ahmednour\StreamBackup\Enums\ReconciliationOutcome;
 use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Support\BackupReconciler;
-use Ahmednour\StreamBackup\Support\BackupVerifier;
+use Ahmednour\StreamBackup\Contracts\DownloadDriver;
 use Ahmednour\StreamBackup\Tests\TestCase;
 use Carbon\CarbonImmutable;
 
@@ -73,7 +73,7 @@ final class BackupReconcilerTest extends TestCase
 
     private function reconciler(): BackupReconciler
     {
-        return new BackupReconciler($this->app->make(BackupVerifier::class));
+        return $this->app->make(BackupReconciler::class);
     }
 
     /**
@@ -297,5 +297,88 @@ final class BackupReconcilerTest extends TestCase
 
         self::assertTrue($found->isEmpty(), 'A row updated moments ago must not be treated as stale yet.');
         unset($recent);
+    }
+
+    public function test_a_backup_that_failed_its_checksum_is_not_finalized(): void
+    {
+        $this->configureLocalDisk();
+        $this->app['config']->set('stream-backup.full_checksum_verification', true);
+
+        $good = "\x1f\x8b" . str_repeat('x', 98);
+        $this->writeRemoteObject('db/corrupt.sql.gz', substr($good, 0, -1) . 'y');
+
+        $backup = $this->makeBackup([
+            'status'   => BackupStatus::Failed->value,
+            'path'     => 'db/corrupt.sql.gz',
+            'size'     => 100,
+            'checksum' => hash('sha256', $good),
+        ]);
+
+        self::assertSame(ReconciliationOutcome::VerificationFailed, $this->reconciler()->reconcile($backup));
+        self::assertSame(BackupStatus::Failed, $backup->refresh()->status);
+    }
+
+    public function test_an_unencrypted_backup_is_still_valid_after_encryption_is_enabled_globally(): void
+    {
+        $this->configureLocalDisk();
+        $this->app['config']->set('stream-backup.encryption.driver', 'sodium');
+        $this->writeRemoteObject('db/plain.sql.gz', "\x1f\x8b" . str_repeat('x', 98));
+
+        $backup = $this->makeBackup(['path' => 'db/plain.sql.gz', 'encryption_driver' => null]);
+
+        self::assertSame(ReconciliationOutcome::Finalized, $this->reconciler()->reconcile($backup));
+    }
+
+    public function test_a_transport_error_during_verification_is_not_an_orphan_candidate(): void
+    {
+        $this->configureLocalDisk();
+        $this->app['config']->set('stream-backup.full_checksum_verification', true);
+
+        $contents = "\x1f\x8b" . str_repeat('x', 98);
+        $this->writeRemoteObject('db/good.sql.gz', $contents);
+
+        $download = $this->createMock(DownloadDriver::class);
+        $download->method('download')->willThrowException(new \RuntimeException('Connection reset by peer'));
+        $this->app->instance(DownloadDriver::class, $download);
+
+        $backup = $this->makeBackup(['path' => 'db/good.sql.gz', 'checksum' => hash('sha256', $contents)]);
+
+        $outcome = $this->reconciler()->reconcile($backup);
+
+        self::assertSame(ReconciliationOutcome::InspectionFailed, $outcome);
+
+        $this->artisan('backup:reconcile', ['--grace' => 0, '--clean' => true])->assertSuccessful();
+        self::assertFileExists($this->root . '/db/good.sql.gz');
+    }
+
+    public function test_a_download_that_ends_early_is_not_reported_as_corruption(): void
+    {
+        $this->configureLocalDisk();
+        $this->app['config']->set('stream-backup.full_checksum_verification', true);
+
+        $contents = "\x1f\x8b" . str_repeat('x', 98);
+        $this->writeRemoteObject('db/good.sql.gz', $contents);
+
+        $partial = fopen('php://temp', 'r+b');
+        fwrite($partial, substr($contents, 0, 40));
+        rewind($partial);
+        $download = $this->createMock(DownloadDriver::class);
+        $download->method('download')->willReturn(new \Ahmednour\StreamBackup\Streams\FileDownloadStream($partial));
+        $this->app->instance(DownloadDriver::class, $download);
+
+        $backup = $this->makeBackup(['path' => 'db/good.sql.gz', 'checksum' => hash('sha256', $contents)]);
+
+        self::assertSame(ReconciliationOutcome::InspectionFailed, $this->reconciler()->reconcile($backup));
+    }
+
+    public function test_a_leftover_part_file_is_invisible_to_reconciliation(): void
+    {
+        $this->configureLocalDisk();
+        $this->writeRemoteObject('db/killed.sql.gz.part', "\x1f\x8b" . str_repeat('x', 98));
+
+        $backup = $this->makeBackup(['path' => 'db/killed.sql.gz']);
+
+        self::assertSame(ReconciliationOutcome::NoRemoteObject, $this->reconciler()->reconcile($backup));
+        self::assertSame(BackupStatus::Uploading, $backup->refresh()->status);
     }
 }
