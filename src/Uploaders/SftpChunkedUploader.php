@@ -69,15 +69,19 @@ final class SftpChunkedUploader implements UploadDriver
         
         $this->ensureDirectoryExists(dirname($remotePath));
 
-        // Create or truncate the remote file once
-        if (! $this->sftp->put($remotePath, '', SFTP::RESUME)) {
-            throw new PipelineException("Cannot open remote path for writing: {$remotePath}");
+        // Stage into a .part file so a worker killed mid-stream never leaves
+        // a partial backup at the final path. Without SFTP::RESUME, put()
+        // truncates a stale .part left by a crashed attempt.
+        $partPath = $remotePath . '.part';
+
+        if (! $this->sftp->put($partPath, '')) {
+            throw new PipelineException("Cannot open remote path for writing: {$partPath}");
         }
 
-        $this->sftp->chmod($this->fileMode, $remotePath);
+        $this->sftp->chmod($this->fileMode, $partPath);
 
         // No uploadId — the open SSH channel IS the session
-        return new SftpWriteSession($this->sftp, $remotePath, $metadata);
+        return new SftpWriteSession($this->sftp, $remotePath, $partPath, $metadata);
     }
 
     public function uploadChunk(WriteSession $session, int $chunkNumber, $body, int $size): void
@@ -91,7 +95,7 @@ final class SftpChunkedUploader implements UploadDriver
         }
 
         // RESUME|STRING appends at current EOF — no offset tracking needed
-        if (! $this->sftp->put($session->remotePath, $data, SFTP::RESUME | SFTP::SOURCE_STRING)) {
+        if (! $this->sftp->put($session->partPath, $data, SFTP::RESUME | SFTP::SOURCE_STRING)) {
             throw new PipelineException("SFTP write failed on chunk {$chunkNumber}.");
         }
 
@@ -110,7 +114,9 @@ final class SftpChunkedUploader implements UploadDriver
     public function complete(WriteSession $session): UploadResult
     {
         assert($session instanceof SftpWriteSession);
-        // Nothing to commit — every uploadChunk() already landed on disk
+
+        $this->moveIntoPlace($session->partPath, $session->remotePath);
+
         return $this->buildResult($session);
     }
 
@@ -119,8 +125,26 @@ final class SftpChunkedUploader implements UploadDriver
         assert($session instanceof SftpWriteSession);
 
         try {
-            $this->sftp->delete($session->remotePath);
+            $this->sftp->delete($session->partPath, false);
         } catch (\Throwable) {}
+    }
+
+    private function moveIntoPlace(string $partPath, string $remotePath): void
+    {
+        if ($this->sftp->rename($partPath, $remotePath)) {
+            return;
+        }
+
+        // Unlike POSIX rename(), an SFTP v3 rename fails when the target
+        // exists, e.g. an object left by an earlier attempt of this backup.
+        if ($this->sftp->file_exists($remotePath)
+            && $this->sftp->delete($remotePath, false)
+            && $this->sftp->rename($partPath, $remotePath)
+        ) {
+            return;
+        }
+
+        throw new PipelineException("SFTP rename failed: '{$partPath}' to '{$remotePath}'.");
     }
 
     private function buildResult(SftpWriteSession $session): UploadResult

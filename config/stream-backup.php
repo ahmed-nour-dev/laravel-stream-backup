@@ -286,8 +286,8 @@ return [
     |       - cron:         uses `stale_multipart.cron` (raw expression)
     |
     |   stale_multipart.stale_hours:
-    |       Hours a multipart upload may remain in 'Uploading' before it is
-    |       considered stale and aborted. Floored at 1.
+    |       Hours a multipart upload may go without uploading a part before it
+    |       is considered stale and aborted. Floored at 1.
     |
     |   reconcile.frequency:  'hourly' | 'everyMinutes' | 'cron'
     |       - everyMinutes: uses `reconcile.minutes`
