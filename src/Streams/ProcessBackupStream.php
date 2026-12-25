@@ -212,24 +212,32 @@ final class ProcessBackupStream implements BackupStream
 
     private function trimStderr(): void
     {
-        // Cut after a newline where there is one, so no line is split between
-        // the part searched here and the part close() searches.
+        // Cut after a newline where there is one nearby. One further on is
+        // ignored, since cutting there would leave little or nothing.
         $cut     = strlen($this->stderrBuffer) - self::MAX_STDERR_BYTES;
         $newline = strpos($this->stderrBuffer, "\n", $cut);
-        $cut     = $newline === false ? $cut : $newline + 1;
 
-        if ($this->trimmedError === null) {
-            $dropped = substr($this->stderrBuffer, 0, $cut);
-
-            if (preg_match(self::ERROR_PATTERN, $dropped, $match, PREG_OFFSET_CAPTURE) === 1) {
-                $before = strrpos(substr($dropped, 0, $match[0][1]), "\n");
-                $start  = max($before === false ? 0 : $before + 1, $match[0][1] - 500);
-
-                $this->trimmedError = substr($dropped, $start, min(strcspn($dropped, "\n", $start), 1000));
-            }
+        if ($newline !== false && $newline - $cut < self::MAX_STDERR_BYTES / 2) {
+            $cut = $newline + 1;
         }
 
-        $this->stderrBuffer = substr($this->stderrBuffer, $cut);
+        // Search the whole buffer, so an error that the cut splits is found.
+        if (
+            $this->trimmedError === null
+            && preg_match(self::ERROR_PATTERN, $this->stderrBuffer, $match, PREG_OFFSET_CAPTURE) === 1
+            && $match[0][1] < $cut
+        ) {
+            $offset = $match[0][1];
+            $before = strrpos(substr($this->stderrBuffer, 0, $offset), "\n");
+            $start  = max($before === false ? 0 : $before + 1, $offset - 500);
+            $length = min(strcspn($this->stderrBuffer, "\n", $start), 1000);
+
+            $this->trimmedError = mb_scrub(substr($this->stderrBuffer, $start, $length), 'UTF-8');
+        }
+
+        // Drop the rest of a UTF-8 character that the cut split, because the
+        // error_message column would reject it.
+        $this->stderrBuffer = ltrim(substr($this->stderrBuffer, $cut), "\x80..\xBF");
     }
 
     private function runOnProcessEnded(): void
