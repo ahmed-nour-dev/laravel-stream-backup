@@ -27,6 +27,16 @@ final class ProcessBackupStream implements BackupStream
      */
     private const MAX_DRAIN_BYTES = 1024 * 1024;
 
+    /**
+     * How much of the end of stderr is kept. The buffer is trimmed back to
+     * this size once it holds twice as much. Error messages quote all of it,
+     * and must fit the 64 KB `error_message` column.
+     */
+    private const MAX_STDERR_BYTES = 16 * 1024;
+
+    /** A failure that mysqldump reports on stderr while still exiting with 0. */
+    private const ERROR_PATTERN = '/\b(ERROR|error\s+\d+)\b/';
+
     /** @var resource */
     private $process;
 
@@ -37,6 +47,9 @@ final class ProcessBackupStream implements BackupStream
     private $stderr;
 
     private string $stderrBuffer = '';
+
+    /** The first error line among the stderr output that was trimmed away. */
+    private ?string $trimmedError = null;
 
     private bool $eof = false;
 
@@ -129,24 +142,30 @@ final class ProcessBackupStream implements BackupStream
                 '%s exited with code %d. stderr: %s',
                 $this->label,
                 $exitCode,
-                trim($this->stderrBuffer),
+                trim($this->stderr()),
             ));
         }
 
         // mysqldump writes table-level failures to stderr while still
         // returning 0. Treat any "ERROR" marker as a hard failure.
-        if ($this->stderrBuffer !== '' && preg_match('/\b(ERROR|error\s+\d+)\b/', $this->stderrBuffer) === 1) {
+        if ($this->trimmedError !== null || preg_match(self::ERROR_PATTERN, $this->stderrBuffer) === 1) {
             throw new DumpPartialException(sprintf(
                 '%s reported errors on stderr: %s',
                 $this->label,
-                trim($this->stderrBuffer),
+                trim($this->stderr()),
             ));
         }
     }
 
+    /**
+     * What the process wrote to stderr. For very long output only the end is
+     * kept, after the first error line of the part that was dropped.
+     */
     public function stderr(): string
     {
-        return $this->stderrBuffer;
+        return $this->trimmedError === null
+            ? $this->stderrBuffer
+            : $this->trimmedError . "\n[...]\n" . $this->stderrBuffer;
     }
 
     public function label(): string
@@ -184,7 +203,41 @@ final class ProcessBackupStream implements BackupStream
         ) {
             $this->stderrBuffer .= $chunk;
             $drained += strlen($chunk);
+
+            if (strlen($this->stderrBuffer) > 2 * self::MAX_STDERR_BYTES) {
+                $this->trimStderr();
+            }
         }
+    }
+
+    private function trimStderr(): void
+    {
+        // Cut after a newline where there is one nearby. One further on is
+        // ignored, since cutting there would leave little or nothing.
+        $cut     = strlen($this->stderrBuffer) - self::MAX_STDERR_BYTES;
+        $newline = strpos($this->stderrBuffer, "\n", $cut);
+
+        if ($newline !== false && $newline - $cut < self::MAX_STDERR_BYTES / 2) {
+            $cut = $newline + 1;
+        }
+
+        // Search the whole buffer, so an error that the cut splits is found.
+        if (
+            $this->trimmedError === null
+            && preg_match(self::ERROR_PATTERN, $this->stderrBuffer, $match, PREG_OFFSET_CAPTURE) === 1
+            && $match[0][1] < $cut
+        ) {
+            $offset = $match[0][1];
+            $before = strrpos(substr($this->stderrBuffer, 0, $offset), "\n");
+            $start  = max($before === false ? 0 : $before + 1, $offset - 500);
+            $length = min(strcspn($this->stderrBuffer, "\n", $start), 1000);
+
+            $this->trimmedError = mb_scrub(substr($this->stderrBuffer, $start, $length), 'UTF-8');
+        }
+
+        // Drop the rest of a UTF-8 character that the cut split, because the
+        // error_message column would reject it.
+        $this->stderrBuffer = ltrim(substr($this->stderrBuffer, $cut), "\x80..\xBF");
     }
 
     private function runOnProcessEnded(): void

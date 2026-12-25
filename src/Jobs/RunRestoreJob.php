@@ -74,6 +74,8 @@ class RunRestoreJob implements ShouldQueue
         }
 
         $lockName = 'stream-backup-slot';
+        // Shared with the SIGTERM handler before get(), so a signal right after
+        // it can't leave the lock held. release() ignores a lock we don't own.
         $lock = $this->lock = Cache::lock($lockName, 86400); // 24-hour max
 
         Log::debug("[Restore] Attempting to acquire lock: {$lockName}");
@@ -175,6 +177,7 @@ class RunRestoreJob implements ShouldQueue
         } finally {
             Log::debug("[Restore] Releasing lock: {$lockName}");
             $lock->release();
+            $this->lock = null;
         }
     }
 
