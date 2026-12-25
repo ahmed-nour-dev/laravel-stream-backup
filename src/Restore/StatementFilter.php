@@ -61,12 +61,13 @@ final class StatementFilter
         }
 
         // mysqldump session save/restore bookkeeping. Guarded by "is a SET
-        // statement (plain or versioned-comment)" so DML that merely contains
-        // the literal "@OLD_" in its data — e.g.
+        // statement (plain or versioned-comment)" so a statement that merely
+        // contains "@OLD_" is never skipped, e.g.
         //   INSERT INTO logs VALUES ('@OLD_TOKEN_CLEANUP')
-        // — is never skipped.
+        // or a trigger whose body uses a variable such as @old_status, which
+        // mysqldump also writes inside a versioned comment.
         if (preg_match(self::OLD_SESSION_VAR_PATTERN, $statement) === 1
-            && (str_starts_with($upper, '/*!') || str_starts_with($upper, 'SET'))) {
+            && preg_match('~^(?:/\*!\d*\s*)?SET\b~', $upper) === 1) {
             return true;
         }
 

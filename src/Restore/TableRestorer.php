@@ -87,6 +87,13 @@ use Illuminate\Support\Facades\Log;
  * table is renamed aside, and a rollback recreates them once every table is
  * back under its own name.
  *
+ * CHECK CONSTRAINTS (own shadow vs. own fresh table)
+ * --------------------------------------------------
+ * On MySQL 8.0.16 and later their names are unique per schema as well, so the
+ * dump's CREATE TABLE would fail with error 3822 against the shadow's copy.
+ * `detachCheckConstraints()` drops them from the shadow, and a rollback adds
+ * them back. MariaDB scopes these names to the table, so nothing is done there.
+ *
  * SESSION STATE
  * -------------
  * mysqldump's header sets the session state its data depends on, but the
@@ -185,6 +192,14 @@ final class TableRestorer implements DumpRestorer
      */
     private array $detachedTriggers = [];
 
+    /**
+     * Map of real table name => the CHECK constraints dropped from its shadow
+     * by detachCheckConstraints(), as constraint name => "CHECK (...)" clause.
+     *
+     * @var array<string, array<string, string>>
+     */
+    private array $detachedChecks = [];
+
     /** Session time zone to load the dump in; null leaves the connection's own. */
     private ?string $dumpTimeZone = null;
 
@@ -255,6 +270,7 @@ final class TableRestorer implements DumpRestorer
         $this->shadows      = [];
         $this->detachedForeignKeys = [];
         $this->detachedTriggers    = [];
+        $this->detachedChecks      = [];
         $sessionStateSaved = false;
         $runningPostTables = false;
 
@@ -321,6 +337,7 @@ final class TableRestorer implements DumpRestorer
                         $db,
                         $this->shadows[$tableName],
                     );
+                    $this->detachCheckConstraints($db, $tableName, $this->shadows[$tableName]);
                 }
                 $processed[$tableName] = $hadOriginal;
 
@@ -356,6 +373,8 @@ final class TableRestorer implements DumpRestorer
                     . 'for manual inspection: ' . implode(', ', $retained)
                     . ($this->detachedTriggers === [] ? '' : '. Their triggers were dropped; '
                         . 'the definitions are in the "Detached trigger" log entries.')
+                    . ($this->detachedChecks === [] ? '' : '. Their CHECK constraints were dropped; '
+                        . 'the definitions are in the "Detached CHECK constraints" log entries.')
                 );
             } else {
                 $this->dropShadows($db, $processed);
@@ -699,6 +718,74 @@ final class TableRestorer implements DumpRestorer
         }
     }
 
+    /**
+     * Drop the named CHECK constraints of a shadow table. See the class
+     * docblock's "CHECK CONSTRAINTS" section.
+     */
+    private function detachCheckConstraints(ConnectionInterface $db, string $table, string $shadow): void
+    {
+        $version = self::rowString($db->selectOne('SELECT VERSION() AS version', [], false), 'version');
+
+        if (stripos($version, 'mariadb') !== false || version_compare($version, '8.0.16', '<')) {
+            return;
+        }
+
+        $created = $db->selectOne('SHOW CREATE TABLE ' . self::quoteIdentifier($shadow), [], false);
+
+        // One constraint per line; newlines inside string literals are escaped.
+        preg_match_all(
+            '/^\s*CONSTRAINT `((?:[^`]|``)+)` (CHECK \(.*?),?$/m',
+            self::rowString($created, 'Create Table'),
+            $matches,
+            PREG_SET_ORDER,
+        );
+
+        $checks = [];
+        foreach ($matches as $match) {
+            $name = str_replace('``', '`', $match[1]);
+
+            // RENAME TABLE renames generated names along with the table.
+            if (! str_starts_with($name, $shadow . '_chk_')) {
+                $checks[$name] = $match[2];
+            }
+        }
+
+        if ($checks === []) {
+            return;
+        }
+
+        Log::info("[Restore] Detached CHECK constraints from `{$table}`.", $checks);
+        $this->execSql($db, 'ALTER TABLE ' . self::quoteIdentifier($shadow) . ' ' . implode(', ', array_map(
+            static fn (int|string $name): string => 'DROP CHECK ' . self::quoteIdentifier((string) $name),
+            array_keys($checks),
+        )));
+        $this->detachedChecks[$table] = $checks;
+    }
+
+    /**
+     * Add back the CHECK constraints dropped by detachCheckConstraints(), once
+     * each table is back under its own name. Best-effort per table: a missing
+     * constraint must not keep the original data out of place.
+     */
+    private function reattachCheckConstraints(ConnectionInterface $db): void
+    {
+        foreach ($this->detachedChecks as $table => $checks) {
+            $clauses = [];
+            foreach ($checks as $name => $definition) {
+                $clauses[] = 'ADD CONSTRAINT ' . self::quoteIdentifier((string) $name) . ' ' . $definition;
+            }
+
+            try {
+                $this->execSql($db, 'ALTER TABLE ' . self::quoteIdentifier((string) $table) . ' ' . implode(', ', $clauses));
+            } catch (\Throwable $e) {
+                Log::error(
+                    "[Restore] Rollback could not add the CHECK constraints back to `{$table}`: " . $e->getMessage(),
+                    $checks,
+                );
+            }
+        }
+    }
+
     private static function quoteIdentifier(string $name): string
     {
         return '`' . str_replace('`', '``', $name) . '`';
@@ -913,14 +1000,22 @@ final class TableRestorer implements DumpRestorer
      * partially-created new table and (if it had an original) rename the
      * shadow back to the real name. Processed in reverse order to respect FK
      * dependencies where possible. Each step is best-effort so one failure
-     * does not prevent restoring the next original. Triggers come last: the
-     * dump may define a trigger of the same name on a different table, which
-     * is only gone once every new table has been dropped.
+     * does not prevent restoring the next original. CHECK constraints and
+     * triggers come last: the dump may define one of the same name on a
+     * different table, which is only gone once every new table has been dropped.
+     *
+     * With atomic_restore off there are no originals to put back, so nothing
+     * is dropped either: it would only delete tables that restored fine, or a
+     * live table the dump had not replaced yet.
      *
      * @param array<string, bool> $processed
      */
     private function rollbackShadows(ConnectionInterface $db, array $processed): void
     {
+        if (! $this->shadowTables) {
+            return;
+        }
+
         foreach (array_reverse($processed, true) as $table => $hadOriginal) {
             try {
                 $this->execSql($db, "DROP TABLE IF EXISTS `{$table}`");
@@ -949,6 +1044,7 @@ final class TableRestorer implements DumpRestorer
             }
         }
 
+        $this->reattachCheckConstraints($db);
         $this->reattachTriggers($db);
     }
 

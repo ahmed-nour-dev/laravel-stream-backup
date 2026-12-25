@@ -257,9 +257,72 @@ final class MySqlDumpRoundTripTest extends TestCase
         self::assertSame(-1, (int) $this->db()->selectOne('SELECT `sbr_rt_double`(21) AS n')->n);
     }
 
+    public function test_a_trigger_that_uses_an_old_prefixed_variable_is_restored(): void
+    {
+        $this->db()->unprepared('CREATE TRIGGER `sbr_rt_users_bu` BEFORE UPDATE ON `sbr_rt_users` FOR EACH ROW BEGIN SET @old_name = OLD.`name`; SET NEW.`name` = CONCAT(@old_name, \'+\'); END');
+
+        $this->restore($this->dump());
+
+        self::assertContains('sbr_rt_users_bu', $this->triggerNames());
+    }
+
+    public function test_named_check_constraints_survive_a_restore_and_a_rollback(): void
+    {
+        $this->skipUnlessMySqlEnforcesChecks();
+        $this->db()->unprepared("ALTER TABLE `sbr_rt_items`
+            ADD COLUMN `label` VARCHAR(20) NOT NULL DEFAULT 'a)b',
+            ADD CONSTRAINT `sbr_rt_chk_id` CHECK (`id` > 0 AND `label` <> 'it''s) `x`'),
+            ADD CONSTRAINT `sbr_rt_chk_off` CHECK (`id` < 5) NOT ENFORCED");
+        $before = $this->createTableSql('sbr_rt_items');
+        $dump   = $this->dump();
+
+        $this->restore($dump);
+        self::assertSame($before, $this->createTableSql('sbr_rt_items'));
+
+        $this->failingRestore($dump . "SELECT * FROM `sbr_rt_missing`;\n");
+        self::assertEqualsCanonicalizing(explode("\n", str_replace(',', '', $before)), explode("\n", str_replace(',', '', $this->createTableSql('sbr_rt_items'))));
+    }
+
+    public function test_without_atomic_restore_a_failure_keeps_the_tables_that_were_already_restored(): void
+    {
+        $this->app['config']->set('stream-backup.restore.atomic_restore', false);
+
+        $this->failingRestore($this->dump() . "SELECT * FROM `sbr_rt_missing`;\n");
+
+        self::assertTrue($this->exists('TABLES', 'TABLE', 'sbr_rt_users'));
+        self::assertSame(2, (int) $this->db()->selectOne('SELECT COUNT(*) AS n FROM `sbr_rt_orders`')->n);
+    }
+
+    public function test_without_atomic_restore_a_dump_without_drop_table_leaves_the_live_table_alone(): void
+    {
+        $this->app['config']->set('stream-backup.restore.atomic_restore', false);
+        $dump = (string) preg_replace('/^DROP TABLE IF EXISTS.*\n/m', '', $this->dump());
+
+        $this->db()->unprepared('INSERT INTO `sbr_rt_items` VALUES (7)');
+
+        // The first table fails with "already exists".
+        $this->failingRestore($dump);
+
+        self::assertSame(7, (int) $this->db()->selectOne('SELECT `id` FROM `sbr_rt_items`')->id);
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    private function skipUnlessMySqlEnforcesChecks(): void
+    {
+        $version = (string) $this->db()->selectOne('SELECT VERSION() AS v')->v;
+
+        if (stripos($version, 'mariadb') !== false || version_compare($version, '8.0.16', '<')) {
+            self::markTestSkipped('CHECK constraint names are unique per schema only on MySQL 8.0.16 and later.');
+        }
+    }
+
+    private function createTableSql(string $table): string
+    {
+        return ((array) $this->db()->selectOne("SHOW CREATE TABLE `{$table}`"))['Create Table'];
+    }
 
     private function db(): ConnectionInterface
     {

@@ -39,6 +39,11 @@ This release fixes several ways a backup could be reported as good when it wasn'
 
 **MySQL restore**
 
+- **Row data that contains the text `DEFINER=` is restored unchanged.** With `strip_definers` on (the default), that text and the word after it were deleted from rows if the same `INSERT` also contained words such as "create" and "view".
+- **Triggers that use a variable such as `@old_status` are no longer dropped without an error.**
+- **Tables with named `CHECK` constraints can be restored** on MySQL 8.0.16 and later with `atomic_restore` on. They failed with "Duplicate check constraint name".
+- **With `atomic_restore` off, a failed restore no longer drops tables.** It deleted every table restored so far, and could delete a live table the dump had not replaced.
+- **Definers with a space in the name are stripped correctly.**
 - **Timestamps and rows with id `0` are restored unchanged.** The restore now uses the time zone recorded in the dump and `NO_AUTO_VALUE_ON_ZERO`. ([#58](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/58))
 - **Restoring selected tables no longer overwrites live views, routines or events.** ([#60](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/60))
 - **A full restore creates views after all tables**, so it also works on an empty server. ([#63](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/63))
@@ -48,6 +53,14 @@ This release fixes several ways a backup could be reported as good when it wasn'
 
 - **A restore no longer deletes or detaches partitions without warning.** It now refuses to start when only one side of a parent and partition pair is being restored. The same applies to `INHERITS` tables. ([#61](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/61))
 - **Indexes and primary keys on partitioned tables are valid after a restore.** The statements that attach each partition's index to its parent were dropped, so `ON CONFLICT` on the parent failed, and a foreign key that references the parent made the whole restore fail and roll back. Indexes with a space in their name were dropped too. Existing backups restore correctly without being taken again. ([#76](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/76))
+
+**All restores**
+
+- **A restore no longer runs twice.** When a restore took longer than the queue connection's `retry_after` (90 seconds by default), a second worker picked up the same job, waited, and ran the whole restore again, overwriting everything written since the first one finished. A restore that has started now runs only once per dispatch.
+- **Stopping a worker with SIGTERM no longer blocks restores for 24 hours.** The restore lock was never released, and once it expired the aborted restore started again.
+- **A failing `RestoreSuccessful` listener no longer reports a finished restore as failed.** The exception is now reported instead.
+- **An empty `--tables=` is now an error.** It used to start a full restore, for example when a shell variable was unset.
+- **A tenant's backup is never restored into the default database by mistake.** This affected backups with no recorded connection when the tenant's id in the config is an integer, or is missing.
 
 **Documentation**
 
@@ -66,6 +79,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - MySQL restores no longer run in strict SQL mode, the same as loading a dump with the `mysql` client. An invalid value in a hand-edited dump is now a warning, not an error.
 - A full PostgreSQL restore now fails if the target has a partition that isn't in the backup. Before, it deleted that partition. The error explains how to proceed.
 - To use the new MySQL options with an already published config file, add the two keys to it. See "Stored procedures, functions and events" in the README for the privileges. Without the routines privilege, `mysqldump` skips routines and still succeeds, so check your first backup.
+- A restore whose worker was killed is not started again by the queue. Run `backup:restore` again after checking the database.
 - Custom encryption drivers: `verifyMagicBytes()` should now throw `BackupVerificationException` for a corrupt object. Other exceptions still fail the backup, but `--clean` won't delete the object.
 - Code that builds or calls these classes without the container needs the new arguments: `BackupReconciler::__construct()` and `BackupCleanupJob::handle()` take a `RemoteObjectDeleter`, and `RunBackupJob::handle()` takes a cache repository (`Illuminate\Contracts\Cache\Repository`).
 

@@ -15,6 +15,7 @@ use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Models\Restore;
 use Ahmednour\StreamBackup\Pipelines\RestorePipeline;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
@@ -45,7 +46,14 @@ class RunRestoreJob implements ShouldQueue
      */
     public int $timeout = 0;
 
+    /**
+     * How long a started restore is remembered, in seconds. Only has to
+     * outlast the time a second copy of the job can wait in the queue.
+     */
+    private const STARTED_TTL = 7 * 86400;
+
     private ?Restore $restoreRecord = null;
+    private ?Lock $lock = null;
     private bool $receivedSigterm = false;
 
     public function __construct(public RestoreContext $context)
@@ -57,8 +65,16 @@ class RunRestoreJob implements ShouldQueue
         Log::debug("[Restore] Job started for backup ID {$this->context->backupId}. Context: ", ['context' => (array) $this->context]);
         $this->setupSignalHandlers();
 
+        if ($this->startedByAnEarlierDelivery()) {
+            // Returning acks this copy of the job.
+            Log::warning('[Restore] Skipped: this restore was already started once. Dispatch a new restore to run it again.', [
+                'backup_id' => $this->context->backupId,
+            ]);
+            return;
+        }
+
         $lockName = 'stream-backup-slot';
-        $lock = Cache::lock($lockName, 86400); // 24-hour max
+        $lock = $this->lock = Cache::lock($lockName, 86400); // 24-hour max
 
         Log::debug("[Restore] Attempting to acquire lock: {$lockName}");
         if (! $lock->get()) {
@@ -69,6 +85,10 @@ class RunRestoreJob implements ShouldQueue
         Log::debug("[Restore] Lock acquired: {$lockName}");
 
         try {
+            if (($startedKey = $this->startedKey()) !== null) {
+                Cache::put($startedKey, true, self::STARTED_TTL);
+            }
+
             if ($this->receivedSigterm) {
                 Log::debug("[Restore] Job aborted due to SIGTERM before processing.");
                 return;
@@ -137,7 +157,13 @@ class RunRestoreJob implements ShouldQueue
                 'duration'            => (int) ceil($result->durationSeconds),
             ]);
 
-            event(new RestoreSuccessful($this->context, $this->restoreRecord, $result));
+            // The restore is done. A listener that fails (a notification, say)
+            // must not report it as failed.
+            try {
+                event(new RestoreSuccessful($this->context, $this->restoreRecord, $result));
+            } catch (\Throwable $e) {
+                report($e);
+            }
             Log::info(sprintf(
                 '[Restore] Successfully completed. Restored %d tables%s.',
                 count($result->tablesRestored),
@@ -150,6 +176,37 @@ class RunRestoreJob implements ShouldQueue
             Log::debug("[Restore] Releasing lock: {$lockName}");
             $lock->release();
         }
+    }
+
+    /**
+     * Whether another delivery of this same queued job already started the
+     * restore. A queue connection hands a job out again once `retry_after`
+     * passes, even if the first worker is still running it or was killed.
+     * Running it again would overwrite whatever was written since.
+     */
+    private function startedByAnEarlierDelivery(): bool
+    {
+        $key = $this->startedKey();
+
+        if ($key === null) {
+            return false;
+        }
+
+        // `queue:retry` keeps the job's uuid but starts again at attempt 1.
+        if ($this->attempts() <= 1) {
+            Cache::forget($key);
+
+            return false;
+        }
+
+        return Cache::has($key);
+    }
+
+    private function startedKey(): ?string
+    {
+        $uuid = $this->job?->uuid();
+
+        return $uuid === null ? null : 'stream_backup:restore_started:' . $uuid;
     }
 
     private function handleFailure(\Throwable $e): void
@@ -218,6 +275,14 @@ class RunRestoreJob implements ShouldQueue
                 } catch (\Throwable $e) {
                     Log::error('[Restore] Failed to mark as aborted: ' . $e->getMessage());
                 }
+            }
+
+            // exit() skips the `finally` in handle(), and the lock would then
+            // block every restore until it expires.
+            try {
+                $this->lock?->release();
+            } catch (\Throwable $e) {
+                Log::error('[Restore] Failed to release the restore lock: ' . $e->getMessage());
             }
 
             exit(128 + SIGTERM);
