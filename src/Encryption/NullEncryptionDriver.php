@@ -7,6 +7,7 @@ namespace Ahmednour\StreamBackup\Encryption;
 use Ahmednour\StreamBackup\Contracts\BackupStream;
 use Ahmednour\StreamBackup\Contracts\EncryptionDriver;
 use Ahmednour\StreamBackup\Contracts\VerifiesMagicBytes;
+use Ahmednour\StreamBackup\Exceptions\BackupVerificationException;
 use Ahmednour\StreamBackup\Models\Backup;
 
 /**
@@ -49,7 +50,7 @@ final class NullEncryptionDriver implements EncryptionDriver, VerifiesMagicBytes
     public function verifyMagicBytes(string $magic, Backup $backup): void
     {
         if (strlen($magic) < 2 || $magic[0] !== "\x1f" || $magic[1] !== "\x8b") {
-            throw new \RuntimeException(sprintf(
+            throw new BackupVerificationException(sprintf(
                 'Backup %s does not start with the gzip magic bytes; the object is likely corrupt.',
                 $backup->path,
             ));

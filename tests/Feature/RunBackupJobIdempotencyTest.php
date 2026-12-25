@@ -179,6 +179,66 @@ final class RunBackupJobIdempotencyTest extends TestCase
         );
     }
 
+    /**
+     * A retry must not compare against the previous attempt's size/checksum,
+     * but the previous object is still at `path` until the retry replaces it,
+     * so its values have to survive until then.
+     */
+    public function test_a_retry_keeps_the_previous_size_and_checksum_until_it_replaces_the_object(): void
+    {
+        $this->app['config']->set('filesystems.disks.local_test.root', $this->root);
+        $this->app['config']->set('stream-backup.verify_after_upload', true);
+        $this->app['config']->set('stream-backup.full_checksum_verification', true);
+
+        $counter = new IdempotencyAttemptCounter();
+        $this->app->make(DumperFactory::class)->extend(
+            'fake-idempotency-flaky',
+            fn () => new FlakyOnceDumper($this->app->make(BinaryLocator::class), $this->app->make('config'), $counter),
+        );
+
+        $context = new BackupContext(
+            tenantId:       null,
+            databaseName:   'sbr_stale_checksum_db',
+            connectionName: 'testing',
+            disk:           'local_test',
+            driver:         'fake-idempotency-flaky',
+        );
+        $path = 'db/stale-checksum.sql.gz';
+
+        // An earlier attempt uploaded this object and it failed its checksum.
+        $backup = Backup::create([
+            'attempt_group_id' => $context->attemptGroupId,
+            'database_name'    => $context->databaseName,
+            'disk'             => 'local_test',
+            'path'             => $path,
+            'status'           => BackupStatus::Failed->value,
+            'size'             => 100,
+            'checksum'         => str_repeat('a', 64),
+            'started_at'       => CarbonImmutable::now()->subMinutes(10),
+        ]);
+
+        $job = new RunBackupJob($context);
+        try {
+            $this->app->call([$job, 'handle']);
+            self::fail('Expected the first retry to throw.');
+        } catch (\Throwable) {
+            // expected
+        }
+
+        $backup->refresh();
+        self::assertSame(100, $backup->size, 'Still describes the object the earlier attempt left behind.');
+        self::assertSame(str_repeat('a', 64), $backup->checksum);
+
+        $this->app->call([$job, 'handle']);
+
+        $backup->refresh();
+        self::assertSame(BackupStatus::Completed, $backup->status, (string) $backup->error_message);
+        $file = $this->root . '/' . $backup->path;
+        self::assertSame(filesize($file), $backup->size);
+        self::assertSame(hash_file('sha256', $file), $backup->checksum);
+        self::assertFileDoesNotExist($file . '.part');
+    }
+
     public function test_reconcile_backups_job_finalizes_a_backup_that_crashed_after_a_complete_upload(): void
     {
         $this->app['config']->set('filesystems.disks.local_test.root', $this->root);

@@ -7,12 +7,12 @@ namespace Ahmednour\StreamBackup\Support;
 use Ahmednour\StreamBackup\Contracts\DownloadDriver;
 use Ahmednour\StreamBackup\Contracts\VerifiesMagicBytes;
 use Ahmednour\StreamBackup\Encryption\EncryptionFactory;
+use Ahmednour\StreamBackup\Exceptions\BackupVerificationException;
 use Ahmednour\StreamBackup\Models\Backup;
 use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3ClientInterface;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Container\Container;
-use phpseclib3\Net\SFTP;
 
 /**
  * Post-upload sanity check: the remote object exists, its size matches what we
@@ -66,13 +66,24 @@ final class BackupVerifier
                 $magic = (string) $range['Body'];
             }
         } elseif ($driverName === 'sftp') {
-            $sftp       = $this->sftpConnect();
-            $remotePath = $this->sftpPath($backup);
+            $connections = $this->container->make(SftpConnectionFactory::class);
+            $sftp        = $connections->connect();
+            $remotePath  = $connections->resolvePath((string) $backup->path);
 
-            $remoteSize = (int) $sftp->filesize($remotePath);
+            // false means the read failed, which says nothing about the
+            // object itself, so it must not be reported as a mismatch.
+            $size = $sftp->filesize($remotePath);
+            if ($size === false) {
+                throw new \RuntimeException("Could not read the size of '{$remotePath}' over SFTP.");
+            }
+            $remoteSize = (int) $size;
 
             if ($length > 0) {
-                $magic = (string) $sftp->get($remotePath, false, 0, $length);
+                $head = $sftp->get($remotePath, false, 0, $length);
+                if ($head === false) {
+                    throw new \RuntimeException("Could not read '{$remotePath}' over SFTP.");
+                }
+                $magic = (string) $head;
             }
         } elseif ($driverName === 'local') {
             $localPath = $this->localPath($backup);
@@ -85,17 +96,18 @@ final class BackupVerifier
 
             if ($length > 0) {
                 $fp = fopen($localPath, 'rb');
-                if ($fp !== false) {
-                    $magic = (string) fread($fp, $length);
-                    fclose($fp);
+                if ($fp === false) {
+                    throw new \RuntimeException("Could not open local backup file for verification: {$localPath}");
                 }
+                $magic = (string) fread($fp, $length);
+                fclose($fp);
             }
         } else {
             throw new \RuntimeException("Verification not supported for driver: {$driverName}");
         }
 
         if ($backup->size !== null && $remoteSize !== (int) $backup->size) {
-            throw new \RuntimeException(sprintf(
+            throw new BackupVerificationException(sprintf(
                 'Backup size mismatch for %s: local=%d remote=%d',
                 $backup->path,
                 $backup->size,
@@ -108,7 +120,7 @@ final class BackupVerifier
         }
 
         if ((bool) $this->config->get('stream-backup.full_checksum_verification', false)) {
-            $this->verifyFullChecksum($backup, $driverName);
+            $this->verifyFullChecksum($backup, $driverName, $remoteSize);
         }
     }
 
@@ -118,7 +130,7 @@ final class BackupVerifier
      * nothing if no checksum was recorded (e.g. a driver that never set
      * UploadResult::$checksum).
      */
-    private function verifyFullChecksum(Backup $backup, string $driverName): void
+    private function verifyFullChecksum(Backup $backup, string $driverName, int $remoteSize): void
     {
         $expected = strtolower((string) $backup->checksum);
 
@@ -130,12 +142,12 @@ final class BackupVerifier
         $method = 'S3 server-side checksum';
 
         if ($remote === null) {
-            $remote = $this->streamRemoteChecksum($backup);
+            $remote = $this->streamRemoteChecksum($backup, $remoteSize);
             $method = 'streaming remote read';
         }
 
         if (! hash_equals($expected, strtolower($remote))) {
-            throw new \RuntimeException(sprintf(
+            throw new BackupVerificationException(sprintf(
                 'Backup checksum mismatch for %s (via %s): expected=%s actual=%s',
                 $backup->path,
                 $method,
@@ -187,14 +199,16 @@ final class BackupVerifier
     /**
      * Streams the remote object back through the configured DownloadDriver
      * and hashes it in bounded-memory chunks — the object is never
-     * buffered whole, regardless of size.
+     * buffered whole, regardless of size. A download that ends early is a
+     * transport failure, not proof that the stored object is corrupt.
      */
-    private function streamRemoteChecksum(Backup $backup): string
+    private function streamRemoteChecksum(Backup $backup, int $remoteSize): string
     {
         $stream    = $this->container->make(DownloadDriver::class)->download((string) $backup->path);
         $chunkSize = (int) $this->config->get('stream-backup.read_chunk', 64 * 1024);
 
-        $hash = hash_init('sha256');
+        $hash      = hash_init('sha256');
+        $bytesRead = 0;
 
         try {
             while (($chunk = $stream->read($chunkSize)) !== null) {
@@ -203,9 +217,19 @@ final class BackupVerifier
                     continue;
                 }
                 hash_update($hash, $chunk);
+                $bytesRead += strlen($chunk);
             }
         } finally {
             $stream->close();
+        }
+
+        if ($bytesRead !== $remoteSize) {
+            throw new \RuntimeException(sprintf(
+                'Could not read all of %s for checksum verification: got %d of %d bytes.',
+                $backup->path,
+                $bytesRead,
+                $remoteSize,
+            ));
         }
 
         return hash_final($hash);
@@ -241,8 +265,9 @@ final class BackupVerifier
         }
 
         if ($driverName === 'sftp') {
-            $sftp       = $this->sftpConnect();
-            $remotePath = $this->sftpPath($backup);
+            $connections = $this->container->make(SftpConnectionFactory::class);
+            $sftp        = $connections->connect();
+            $remotePath  = $connections->resolvePath((string) $backup->path);
 
             if (! $sftp->file_exists($remotePath)) {
                 return null;
@@ -266,41 +291,6 @@ final class BackupVerifier
     {
         $configured = $this->config->get("filesystems.disks.{$backup->disk}.bucket");
         return is_string($configured) && $configured !== '' ? $configured : $backup->disk;
-    }
-
-    private function sftpConnect(): SFTP
-    {
-        if (! class_exists(SFTP::class)) {
-            throw new \RuntimeException("SFTP verification requires phpseclib/phpseclib.");
-        }
-
-        $cfg  = (array) $this->config->get('stream-backup.destination', []);
-        $sftp = new SFTP($cfg['host'], (int) ($cfg['port'] ?? 22));
-
-        $authed = isset($cfg['private_key'])
-            ? $sftp->login(
-                $cfg['username'],
-                \phpseclib3\Crypt\PublicKeyLoader::load(
-                    file_get_contents($cfg['private_key']),
-                    $cfg['passphrase'] ?? false
-                )
-            )
-            : $sftp->login($cfg['username'], $cfg['password'] ?? '');
-
-        if (! $authed) {
-            throw new \RuntimeException("SFTP verification failed: Authentication failed.");
-        }
-
-        return $sftp;
-    }
-
-    private function sftpPath(Backup $backup): string
-    {
-        $cfg  = (array) $this->config->get('stream-backup.destination', []);
-        $root = (string) ($cfg['root'] ?? '');
-        $path = ltrim((string) $backup->path, '/');
-
-        return $root !== '' ? rtrim($root, '/') . '/' . $path : $path;
     }
 
     private function localPath(Backup $backup): string

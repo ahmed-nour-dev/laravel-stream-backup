@@ -51,12 +51,16 @@ final class LocalDiskUploader implements UploadDriver
             mkdir($dir, 0755, true);
         }
 
-        $handle = fopen($fullPath, 'wb');
+        // Stage into a .part file so a worker killed mid-stream never leaves
+        // a partial backup at the final path. 'wb' truncates a stale one.
+        $partPath = $fullPath . '.part';
+
+        $handle = fopen($partPath, 'wb');
         if (! is_resource($handle)) {
-            throw new PipelineException("Cannot open local path for writing: {$fullPath}");
+            throw new PipelineException("Cannot open local path for writing: {$partPath}");
         }
 
-        return new LocalWriteSession($handle, $fullPath, $metadata);
+        return new LocalWriteSession($handle, $fullPath, $partPath, $metadata);
     }
 
     public function uploadChunk(WriteSession $session, int $chunkNumber, $body, int $size): void
@@ -73,15 +77,30 @@ final class LocalDiskUploader implements UploadDriver
     public function complete(WriteSession $session): UploadResult
     {
         assert($session instanceof LocalWriteSession);
-        fclose($session->handle);
+
+        $flushed = fflush($session->handle);
+        $closed  = fclose($session->handle);
+        if (! $flushed || ! $closed) {
+            throw new PipelineException("Failed to flush local backup file: {$session->partPath}");
+        }
+
+        if (! rename($session->partPath, $session->localPath)) {
+            throw new PipelineException("Failed to move '{$session->partPath}' to '{$session->localPath}'.");
+        }
+
         return $this->buildResult($session);
     }
 
     public function abort(WriteSession $session): void
     {
         assert($session instanceof LocalWriteSession);
-        fclose($session->handle);
-        @unlink($session->localPath);
+
+        // complete() may already have closed the handle before failing.
+        if (is_resource($session->handle)) {
+            fclose($session->handle);
+        }
+
+        @unlink($session->partPath);
     }
 
     private function buildResult(LocalWriteSession $session): UploadResult

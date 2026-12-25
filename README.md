@@ -312,7 +312,7 @@ public function boot(): void
 `auto_schedule` (enabled by default) registers:
 
 - `AbortStaleMultipartUploads` — aborts orphaned multipart uploads on the bucket
-- `BackupCleanupJob` — prunes old backups per retention tier
+- `BackupCleanupJob` — prunes old backups per retention tier, from the backup's disk or, with the `sftp` destination, from the SFTP server
 - `ReconcileBackupsJob` — finalizes backups stuck between "remote object written" and "database marked Completed"; see [Idempotent Completion & Remote-Object Reconciliation](#idempotent-completion--remote-object-reconciliation)
 
 All three jobs support configurable frequencies via config or env vars:
@@ -373,10 +373,15 @@ actually fine.
 built from `started_at` on its `backups` row — set once, on the *first*
 attempt, and never touched by a retry-reset. Every retry of the same
 `attempt_group_id` therefore resolves to the exact same S3 key / SFTP
-path / local file, and every uploader (`S3MultipartUploader`,
-`SftpChunkedUploader`, `LocalDiskUploader`) truncates on open — so a
-retry safely overwrites a half-written object from a crashed attempt
-instead of leaving it behind at a path nothing will ever look at again.
+path / local file, so a retry replaces whatever a crashed attempt left
+there instead of leaving it behind at a path nothing will ever look at again.
+
+**Atomic uploads.** An unfinished upload is never visible at the backup's
+path. S3 only creates the object when the multipart upload completes. SFTP
+and local uploads are written to `<path>.part`, which is renamed to `<path>`
+once every byte is written. A worker killed mid-upload can leave a `.part`
+file: a retry truncates and reuses it, but if no retry follows, nothing
+deletes it and you can remove it by hand.
 
 **Idempotent finalization.** If `RunBackupJob` is delivered again for a
 logical backup that is already `Completed` (a duplicate queue delivery,
@@ -393,9 +398,10 @@ exhausted, or the whole job payload lost). For a non-Completed row with a
 | It finds... | Outcome | Effect |
 |---|---|---|
 | No object at `path` | `NoRemoteObject` | Row is left alone — the backup genuinely never finished. |
-| An object whose size matches (or no size was ever recorded) and passes the usual magic-byte check | `Finalized` | Row is atomically moved to `Completed` (`UPDATE ... WHERE status != 'completed'`, so a live worker finishing the same row at the same moment always wins the race). |
+| An object whose size matches (or no size was ever recorded) and passes the usual magic-byte check (plus the checksum check, if `full_checksum_verification` is on) | `Finalized` | Row is atomically moved to `Completed` (`UPDATE ... WHERE status != 'completed'`, so a live worker finishing the same row at the same moment always wins the race). |
 | A 0-byte object, or one whose size disagrees with what was recorded | `SizeMismatch` | Row is left alone; flagged as an orphan candidate. |
-| An object that fails magic-byte verification | `VerificationFailed` | Row is left alone; flagged as an orphan candidate. |
+| An object with the wrong magic bytes or checksum | `VerificationFailed` | Row is left alone; flagged as an orphan candidate. |
+| An object it can't read or verify (network, authentication or configuration error) | `InspectionFailed` | Row is left alone, and `--clean` never deletes the object. |
 | Already `Completed` | `AlreadyCompleted` | No-op — reconciling the same row twice is always safe. |
 
 `ReconcileBackupsJob` runs this sweep on a schedule (`stream-backup.schedule.reconcile`,
@@ -500,7 +506,7 @@ Because that fallback re-reads the entire object, enabling this for large backup
 | `schedule.cleanup.frequency` | `daily` | Cleanup job cadence |
 | `schedule.cleanup.time` | `03:15` | HH:MM (24h) for daily/weekly/monthly cleanup |
 | `schedule.stale_multipart.frequency` | `hourly` | Stale multipart abort cadence |
-| `schedule.stale_multipart.stale_hours` | `6` | Hours before a multipart upload is considered stale |
+| `schedule.stale_multipart.stale_hours` | `6` | Hours without progress before a multipart upload is considered stale |
 | `schedule.reconcile.frequency` | `hourly` | Reconciliation sweep cadence — see [Idempotent Completion & Remote-Object Reconciliation](#idempotent-completion--remote-object-reconciliation) |
 | `schedule.reconcile.grace_minutes` | `30` | Minutes a non-completed backup must be idle before the sweep will inspect its remote object |
 | `restore.strip_definers` | `true` | Strips `DEFINER=` clauses from restored DDL (avoids error 1227 on managed MySQL) |
