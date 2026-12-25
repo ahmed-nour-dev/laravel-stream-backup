@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ahmednour\StreamBackup\Tests\Unit\Streams;
 
+use Ahmednour\StreamBackup\Exceptions\DumpPartialException;
 use Ahmednour\StreamBackup\Exceptions\DumpFailedException;
 use Ahmednour\StreamBackup\Streams\ProcessBackupStream;
 use PHPUnit\Framework\TestCase;
@@ -114,5 +115,43 @@ final class ProcessBackupStreamTest extends TestCase
         $stream->close();
 
         self::assertTrue($stream->isEof());
+    }
+
+    /**
+     * Runs a script to its end and returns the closed stream's stderr, or the
+     * error that close() raised.
+     */
+    private function stderrOf(string $script): string
+    {
+        [$process, $stdout, $stderr] = $this->spawn($script);
+        $stream = new ProcessBackupStream($process, $stdout, $stderr, 'test');
+
+        while ($stream->read() !== null) {
+            usleep(500);
+        }
+
+        try {
+            $stream->close();
+        } catch (DumpPartialException $e) {
+            return $e->getMessage();
+        }
+
+        return $stream->stderr();
+    }
+
+    public function test_only_the_end_of_very_long_stderr_output_is_kept(): void
+    {
+        $stderr = $this->stderrOf('yes "some warning" | head -c 5000000 >&2; echo "last line" >&2');
+
+        self::assertLessThan(40 * 1024, strlen($stderr));
+        self::assertStringEndsWith("last line\n", $stderr);
+    }
+
+    public function test_an_early_error_is_still_reported_after_very_long_stderr_output(): void
+    {
+        $message = $this->stderrOf('echo "mysqldump: Got error 1146 on t" >&2; yes "some warning" | head -c 5000000 >&2');
+
+        self::assertStringContainsString('reported errors on stderr: mysqldump: Got error 1146 on t', $message);
+        self::assertLessThan(40 * 1024, strlen($message));
     }
 }

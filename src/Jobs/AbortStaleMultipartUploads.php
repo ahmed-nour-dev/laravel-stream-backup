@@ -63,7 +63,9 @@ class AbortStaleMultipartUploads implements ShouldQueue
         // abort is best-effort. Either way only the attempt still knows the id.
         BackupAttempt::query()
             ->with('backup')
-            ->where('status', '!=', BackupStatus::Completed->value)
+            // From Verifying on, the upload is complete: nothing to abort, and
+            // a long checksum verification may still be running.
+            ->whereNotIn('status', [BackupStatus::Verifying->value, BackupStatus::Completed->value])
             ->whereNotNull('upload_id')
             ->where('updated_at', '<', $threshold)
             ->chunkById(50, function ($attempts) use ($s3): void {

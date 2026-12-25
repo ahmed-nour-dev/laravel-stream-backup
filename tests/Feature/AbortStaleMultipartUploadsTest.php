@@ -119,4 +119,20 @@ final class AbortStaleMultipartUploadsTest extends TestCase
 
         self::assertSame(BackupStatus::Aborted, $stale->refresh()->status);
     }
+
+    public function test_it_leaves_an_attempt_that_is_still_verifying_alone(): void
+    {
+        $this->fakeS3();
+        $attempt = $this->uploading('current', startedHoursAgo: 10, updatedHoursAgo: 0)->attempts()->create([
+            'attempt_number' => 1,
+            'status'         => BackupStatus::Verifying->value,
+            'upload_id'      => 'verifying',
+            'updated_at'     => CarbonImmutable::now()->subHours(7),
+        ]);
+
+        dispatch_sync(new AbortStaleMultipartUploads());
+
+        self::assertSame([], $this->abortedUploadIds);
+        self::assertSame(BackupStatus::Verifying, $attempt->refresh()->status);
+    }
 }
