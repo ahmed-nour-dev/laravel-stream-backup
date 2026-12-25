@@ -223,6 +223,40 @@ final class MySqlDumpRoundTripTest extends TestCase
         self::assertEquals($before, $this->triggerDefinitions());
     }
 
+    public function test_routines_and_events_are_backed_up_and_restored_when_enabled(): void
+    {
+        $this->app['config']->set('stream-backup.dump.drivers.mysql.include_routines', true);
+        $this->app['config']->set('stream-backup.dump.drivers.mysql.include_events', true);
+        $this->createRoutinesAndEvent();
+        // A view calling a function only restores if the function comes first.
+        $this->db()->unprepared('CREATE OR REPLACE VIEW `sbr_rt_orders_summary` AS SELECT `sbr_rt_double`(21) AS `n`');
+
+        $dump = $this->dump();
+        $this->cleanSchema();
+        self::assertFalse($this->exists('ROUTINES', 'ROUTINE', 'sbr_rt_double'));
+
+        $this->restore($dump);
+
+        self::assertSame(42, (int) $this->db()->selectOne('SELECT `n` FROM `sbr_rt_orders_summary`')->n);
+        self::assertTrue($this->exists('ROUTINES', 'ROUTINE', 'sbr_rt_add_item'));
+        self::assertTrue($this->exists('EVENTS', 'EVENT', 'sbr_rt_nightly'));
+    }
+
+    public function test_restoring_one_table_leaves_live_routines_alone(): void
+    {
+        $this->app['config']->set('stream-backup.dump.drivers.mysql.include_routines', true);
+        $this->createRoutinesAndEvent();
+        $dump = $this->dump();
+        self::assertStringContainsString('sbr_rt_double', $dump);
+
+        $this->db()->unprepared('DROP FUNCTION `sbr_rt_double`');
+        $this->db()->unprepared('CREATE FUNCTION `sbr_rt_double`(n INT) RETURNS INT DETERMINISTIC NO SQL RETURN -1');
+
+        $this->restore($dump, ['sbr_rt_zones']);
+
+        self::assertSame(-1, (int) $this->db()->selectOne('SELECT `sbr_rt_double`(21) AS n')->n);
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
@@ -269,9 +303,20 @@ final class MySqlDumpRoundTripTest extends TestCase
         $db->unprepared('SET SESSION sql_mode = @mode');
     }
 
+    private function createRoutinesAndEvent(): void
+    {
+        $db = $this->db();
+        $db->unprepared('CREATE FUNCTION `sbr_rt_double`(n INT) RETURNS INT DETERMINISTIC NO SQL BEGIN DECLARE r INT; SET r = n * 2; RETURN r; END');
+        $db->unprepared('CREATE PROCEDURE `sbr_rt_add_item`(n INT) BEGIN INSERT INTO `sbr_rt_items` VALUES (n); END');
+        $db->unprepared('CREATE EVENT `sbr_rt_nightly` ON SCHEDULE EVERY 1 DAY DISABLE DO DELETE FROM `sbr_rt_items`');
+    }
+
     private function cleanSchema(): void
     {
         $db = $this->db();
+        $db->unprepared('DROP FUNCTION IF EXISTS `sbr_rt_double`');
+        $db->unprepared('DROP PROCEDURE IF EXISTS `sbr_rt_add_item`');
+        $db->unprepared('DROP EVENT IF EXISTS `sbr_rt_nightly`');
         $db->unprepared('SET FOREIGN_KEY_CHECKS = 0');
         $rows = $db->select(
             'SELECT TABLE_NAME AS name, TABLE_TYPE AS type FROM information_schema.TABLES '

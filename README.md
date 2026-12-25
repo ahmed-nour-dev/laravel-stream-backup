@@ -208,6 +208,31 @@ php artisan backup:cleanup                 # apply retention policy
 php artisan backup:reconcile               # recover backups stuck between upload and finalization
 ```
 
+### Stored procedures, functions and events
+
+Triggers and views are always part of a MySQL backup. Stored procedures, functions and scheduled events are not, because reading them needs privileges your backup user may not have. Turn them on once it does:
+
+```env
+STREAM_BACKUP_MYSQL_ROUTINES=true
+STREAM_BACKUP_MYSQL_EVENTS=true
+```
+
+| Option | Privilege the backup user needs |
+|---|---|
+| `STREAM_BACKUP_MYSQL_ROUTINES` | `SHOW_ROUTINE` (MySQL 8.0.20+), or `SELECT` on `mysql.proc` (MySQL 5.7, MariaDB) |
+| `STREAM_BACKUP_MYSQL_EVENTS` | `EVENT` on the database |
+
+```sql
+GRANT SHOW_ROUTINE ON *.* TO 'backup'@'%';
+GRANT EVENT ON `your_database`.* TO 'backup'@'%';
+```
+
+> ⚠️ **Check the first backup.** Without the `EVENT` privilege the backup fails, but without the routines privilege `mysqldump` leaves the routines out and still reports success.
+
+If you published `config/stream-backup.php` before these options existed, add `include_routines` and `include_events` under `dump.drivers.mysql` for the variables to take effect.
+
+A full restore replays routines and events after all tables; see [MySQL restore](#mysql-restore). The restore user needs `CREATE ROUTINE`, `ALTER ROUTINE` and `EVENT`. With binary logging on (the MySQL 8 default), creating functions also needs `SUPER` or `log_bin_trust_function_creators = 1` on the server.
+
 ### Restore
 
 > ℹ️ **Same engine only.** `backup:restore` restores `mysqldump`, plain-format `pg_dump` and `sqlite3 .dump` backups into a connection of the same engine. Restoring a backup into a different engine (for example MySQL into PostgreSQL) is rejected before anything is downloaded.
@@ -492,6 +517,8 @@ Because that fallback re-reads the entire object, enabling this for large backup
 | `destination.directory_visibility` | `private` | SFTP only, deprecated in favor of `directory_mode`: `private` → `0700`, `public` → `0755` |
 | `dump.driver` | `auto` | `auto`, `mysql`, `pgsql`, `sqlite`, or custom |
 | `dump.drivers.mysql.binary` | `mysqldump` | Path/name of the mysqldump binary |
+| `dump.drivers.mysql.include_routines` | `false` | Also back up stored procedures and functions (`STREAM_BACKUP_MYSQL_ROUTINES`) — see [Stored procedures, functions and events](#stored-procedures-functions-and-events) |
+| `dump.drivers.mysql.include_events` | `false` | Also back up scheduled events (`STREAM_BACKUP_MYSQL_EVENTS`) |
 | `dump.drivers.pgsql.binary` | `pg_dump` | Path/name of the pg_dump binary |
 | `dump.drivers.sqlite.binary` | `sqlite3` | Path/name of the sqlite3 binary |
 | `compression.driver` | `auto` | `auto` (prefers pigz, falls back to gzip), `pigz`, or `gzip` |
