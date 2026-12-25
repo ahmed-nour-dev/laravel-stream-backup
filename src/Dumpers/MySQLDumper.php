@@ -46,6 +46,11 @@ final class MySQLDumper extends AbstractProcessDumper
             )
         );
 
+        $extraFlags = array_merge(
+            (array) $this->config->get('stream-backup.dump.extra_flags', []),
+            $context->extraDumpFlags,
+        );
+
         return array_merge(
             [
                 $binary,
@@ -54,10 +59,26 @@ final class MySQLDumper extends AbstractProcessDumper
                 '--quick',
                 '--skip-lock-tables',
             ],
-            (array) $this->config->get('stream-backup.dump.extra_flags', []),
-            $context->extraDumpFlags,
+            // Before the extra flags, so an explicit --skip-routines or
+            // --skip-events there still wins.
+            $this->optInFlag('include_routines', '--routines', $extraFlags),
+            $this->optInFlag('include_events', '--events', $extraFlags),
+            $extraFlags,
             [$credentials->database],
         );
+    }
+
+    /**
+     * The flag, if its config option is on and it isn't already given.
+     *
+     * @param  array<int, string> $extraFlags
+     * @return list<string>
+     */
+    private function optInFlag(string $option, string $flag, array $extraFlags): array
+    {
+        $enabled = (bool) $this->config->get("stream-backup.dump.drivers.mysql.{$option}", false);
+
+        return $enabled && ! in_array($flag, $extraFlags, true) ? [$flag] : [];
     }
 
     public function name(): string

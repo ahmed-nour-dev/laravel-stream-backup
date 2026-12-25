@@ -55,6 +55,69 @@ final class MySQLDumperTest extends TestCase
         );
     }
 
+    /**
+     * @param string[] $contextFlags
+     * @return string[]
+     */
+    private function command(array $contextFlags = []): array
+    {
+        [$dumper] = $this->makeDumper();
+        $context  = new BackupContext(
+            tenantId:       null,
+            databaseName:   'test_db',
+            connectionName: 'mysql',
+            disk:           'spaces',
+            extraDumpFlags: $contextFlags,
+        );
+
+        $method = new \ReflectionMethod($dumper, 'buildCommand');
+        $method->setAccessible(true);
+
+        return $method->invoke($dumper, $context);
+    }
+
+    public function test_routines_and_events_are_left_out_by_default(): void
+    {
+        $command = $this->command();
+
+        self::assertNotContains('--routines', $command);
+        self::assertNotContains('--events', $command);
+    }
+
+    public function test_routines_and_events_are_opt_in_separately(): void
+    {
+        config()->set('stream-backup.dump.drivers.mysql.include_routines', true);
+        self::assertContains('--routines', $this->command());
+        self::assertNotContains('--events', $this->command());
+
+        config()->set('stream-backup.dump.drivers.mysql.include_events', true);
+        self::assertContains('--events', $this->command());
+        self::assertSame('test_db', array_slice($this->command(), -1)[0], 'The database name must stay last.');
+    }
+
+    public function test_routines_and_events_flags_are_not_duplicated(): void
+    {
+        config()->set('stream-backup.dump.drivers.mysql.include_routines', true);
+        config()->set('stream-backup.dump.drivers.mysql.include_events', true);
+        config()->set('stream-backup.dump.extra_flags', ['--routines']);
+
+        $counts = array_count_values($this->command(['--events']));
+
+        self::assertSame(1, $counts['--routines']);
+        self::assertSame(1, $counts['--events']);
+    }
+
+    public function test_an_explicit_skip_flag_overrides_the_option(): void
+    {
+        config()->set('stream-backup.dump.drivers.mysql.include_routines', true);
+        config()->set('stream-backup.dump.extra_flags', ['--skip-routines']);
+
+        $command = $this->command();
+
+        // mysqldump honours the last of two conflicting flags.
+        self::assertGreaterThan(array_search('--routines', $command, true), array_search('--skip-routines', $command, true));
+    }
+
     public function test_credential_file_exists_while_the_process_is_running_and_is_removed_after_a_successful_close(): void
     {
         [$dumper, $credentialFile] = $this->makeDumper('/bin/true');
