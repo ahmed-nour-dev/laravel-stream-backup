@@ -4,14 +4,59 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+This release fixes several ways a backup could be reported as good when it wasn't, or a restore could change or delete data without an error. MySQL backups can now include routines and events. There are no new migrations and no changed config defaults, but some behaviour changes, so read the upgrade notes.
+
 ### Security fixes
 
-- **Local backups are no longer readable by other accounts on the server.** `LocalDiskUploader` never set permissions, so with a typical umask backup files were `0644` in `0755` directories, and any local account could read an unencrypted dump. Files are now `0600` and new directories `0700`, the defaults SFTP already uses. `destination.file_mode`, `directory_mode` and the `visibility` settings now apply to the local driver too.
+- **Local backups are no longer readable by other accounts on the server.** `LocalDiskUploader` never set permissions, so with a typical umask backup files were `0644` in `0755` directories, and any local account could read an unencrypted dump. Files are now `0600` and new directories `0700`, the defaults SFTP already uses. `destination.file_mode`, `directory_mode` and the `visibility` settings now apply to the local driver too. ([#70](https://github.com/ahmed-nour-dev/laravel-stream-backup/pull/70))
+
+### New features
+
+- **MySQL routines and events can be backed up.** Set `dump.drivers.mysql.include_routines` (`STREAM_BACKUP_MYSQL_ROUTINES`) for stored procedures and functions, and `include_events` (`STREAM_BACKUP_MYSQL_EVENTS`) for scheduled events. Both are off by default because the backup user needs extra privileges. A full restore replays them after the tables. ([#64](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/64))
+
+### Fixes
+
+**Backups**
+
+- **A half-written local or SFTP backup is no longer marked `Completed`.** Uploads now go to `<path>.part` and are renamed once every byte is written, so a worker killed mid-upload leaves nothing at the backup's path for `BackupReconciler` to accept. ([#59](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/59))
+- **SFTP retries no longer append to the previous attempt's partial file.** ([#68](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/68))
+- **SFTP backups are deleted from the SFTP server.** Retention cleanup and `backup:reconcile --clean` deleted through `default_disk`, so the SFTP file could stay forever while its row was removed. ([#68](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/68))
+- **A backup that failed its checksum is no longer reconciled to `Completed`.** ([#66](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/66))
+- **`backup:reconcile --clean` only deletes objects that are confirmed corrupt.** Network, authentication and configuration errors now give `inspection_failed`, and unencrypted backups stay valid after encryption is turned on. ([#67](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/67))
+- **Live S3 uploads are no longer aborted as stale.** `AbortStaleMultipartUploads` now counts from the last uploaded part, not from the first attempt's start, and logs an abort that fails. ([#67](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/67))
+- **Re-queued backups stay on their own connection and queue** when all slots are busy, instead of moving to the app's default queue. ([#65](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/65))
+- **One backup can no longer run in two workers at once.** A job delivered a second time goes back to the queue until the first worker's lock expires. ([#65](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/65))
+- **MySQL credentials with special characters work.** Passwords containing `#` or a backslash, or with leading or trailing spaces, could fail with "Access denied". ([#69](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/69))
+
+**MySQL restore**
+
+- **Timestamps and rows with id `0` are restored unchanged.** The restore now uses the time zone recorded in the dump and `NO_AUTO_VALUE_ON_ZERO`. ([#58](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/58))
+- **Restoring selected tables no longer overwrites live views, routines or events.** ([#60](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/60))
+- **A full restore creates views after all tables**, so it also works on an empty server. ([#63](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/63))
+- **`atomic_restore` works on tables with triggers.** The live triggers are set aside during the restore and recreated if it rolls back. ([#62](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/62))
+
+**PostgreSQL restore**
+
+- **A restore no longer deletes or detaches partitions without warning.** It now refuses to start when only one side of a parent and partition pair is being restored. The same applies to `INHERITS` tables. ([#61](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/61))
+- **Indexes and primary keys on partitioned tables are valid after a restore.** The statements that attach each partition's index to its parent were dropped, so `ON CONFLICT` on the parent failed, and a foreign key that references the parent made the whole restore fail and roll back. Indexes with a space in their name were dropped too. Existing backups restore correctly without being taken again. ([#76](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/76))
+
+**Documentation**
+
+- **Restore disk usage is described correctly.** A restore needs roughly the uncompressed size of all the tables being restored, not of one table at a time. ([#52](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/52))
 
 ### Upgrade notes
 
 - Backups written before this release keep their old permissions. See "Local Backup Permissions" in the README for a one-line fix.
 - If another user on the server reads your local backups (a sync script, for example), set `destination.file_mode` and `destination.directory_mode`, such as `'0640'` and `'0750'`.
+- Set `retry_after` on the backup queue connection (`config/queue.php`, 90 seconds by default) above `timeouts.max_runtime` and every per-tenant `timeout`, for example `21900` for the default 6 hours. After a worker is killed, its backup is retried only once its lock expires (`max_runtime` + 5 minutes, or `queue.slot_ttl` if longer).
+- Local and SFTP backups marked `Completed` by an earlier version may be incomplete if a worker was killed during the upload. Check unencrypted ones with `gzip -t`.
+- SFTP users: earlier versions may have removed the rows of expired backups but left the files on the server. This version can't find those files, so check for old ones and delete them by hand.
+- A worker killed during a local or SFTP upload can leave a `.part` file. A retry reuses it. If no retry follows, delete it by hand.
+- MySQL restores no longer run in strict SQL mode, the same as loading a dump with the `mysql` client. An invalid value in a hand-edited dump is now a warning, not an error.
+- A full PostgreSQL restore now fails if the target has a partition that isn't in the backup. Before, it deleted that partition. The error explains how to proceed.
+- To use the new MySQL options with an already published config file, add the two keys to it. See "Stored procedures, functions and events" in the README for the privileges. Without the routines privilege, `mysqldump` skips routines and still succeeds, so check your first backup.
+- Custom encryption drivers: `verifyMagicBytes()` should now throw `BackupVerificationException` for a corrupt object. Other exceptions still fail the backup, but `--clean` won't delete the object.
+- Code that builds or calls these classes without the container needs the new arguments: `BackupReconciler::__construct()` and `BackupCleanupJob::handle()` take a `RemoteObjectDeleter`, and `RunBackupJob::handle()` takes a cache repository (`Illuminate\Contracts\Cache\Repository`).
 
 ## v1.9.0 (2026-11-02)
 
