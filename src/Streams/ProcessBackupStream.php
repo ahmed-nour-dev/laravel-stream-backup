@@ -10,8 +10,10 @@ use Ahmednour\StreamBackup\Exceptions\DumpPartialException;
 
 /**
  * Wraps the stdout pipe of a proc_open()'d child process as a non-blocking
- * BackupStream. Stderr is drained on every read() so it cannot fill its
- * kernel buffer and block the child.
+ * BackupStream. Stderr is drained on every read(), but read() may not be
+ * called until stdout has data, so a caller that waits on stdout must also
+ * call drainStderr() while it waits. Otherwise the child can fill the stderr
+ * pipe and block before it writes any data.
  *
  * On close(), the process exit code is validated:
  *  - non-zero exit  => DumpFailedException
@@ -19,6 +21,12 @@ use Ahmednour\StreamBackup\Exceptions\DumpPartialException;
  */
 final class ProcessBackupStream implements BackupStream
 {
+    /**
+     * Upper bound for one drainStderr() call, so a child that writes to
+     * stderr without pause cannot keep the caller from its timeout checks.
+     */
+    private const MAX_DRAIN_BYTES = 1024 * 1024;
+
     /** @var resource */
     private $process;
 
@@ -141,6 +149,11 @@ final class ProcessBackupStream implements BackupStream
         return $this->stderrBuffer;
     }
 
+    public function label(): string
+    {
+        return $this->label;
+    }
+
     /**
      * Expose the raw process and pipe resources for stream_select().
      *
@@ -152,14 +165,25 @@ final class ProcessBackupStream implements BackupStream
         return new PipeSet($this->process, $this->stdout, $this->stderr);
     }
 
-    private function drainStderr(): void
+    /**
+     * Move whatever the child has written to stderr into the buffer, without
+     * blocking. Safe to call at any time, including after close().
+     */
+    public function drainStderr(): void
     {
         if (! is_resource($this->stderr)) {
             return;
         }
 
-        while (($chunk = @fread($this->stderr, 8192)) !== false && $chunk !== '') {
+        $drained = 0;
+
+        while (
+            $drained < self::MAX_DRAIN_BYTES
+            && ($chunk = @fread($this->stderr, 8192)) !== false
+            && $chunk !== ''
+        ) {
             $this->stderrBuffer .= $chunk;
+            $drained += strlen($chunk);
         }
     }
 

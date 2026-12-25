@@ -14,6 +14,7 @@ use Ahmednour\StreamBackup\Encryption\EncryptionFactory;
 use Ahmednour\StreamBackup\Events\CompressionCompleted;
 use Ahmednour\StreamBackup\Events\DatabaseDumped;
 use Ahmednour\StreamBackup\Events\UploadFinished;
+use Ahmednour\StreamBackup\Exceptions\BackupTimeoutException;
 use Ahmednour\StreamBackup\Exceptions\PipelineCancelledException;
 use Ahmednour\StreamBackup\Exceptions\PipelineException;
 use Ahmednour\StreamBackup\Streams\ChecksumStream;
@@ -50,6 +51,9 @@ use Illuminate\Contracts\Config\Repository as Config;
  */
 final class StreamPipeline
 {
+    /** Bytes of each process's stderr to include in a timeout error. */
+    private const MAX_STDERR_IN_ERROR = 2000;
+
     public function __construct(
         private readonly DumperFactory $dumperFactory,
         private readonly CompressionDriver $compression,
@@ -131,6 +135,12 @@ final class StreamPipeline
                     throw new PipelineCancelledException('Backup pipeline cancelled.');
                 }
                 $timeoutGuard->check();
+
+                // stream_select() below waits only on stdout and stdin. Empty
+                // both stderr pipes here, or a process that fills one before
+                // writing any data would block until the idle timeout.
+                $dumpStream->drainStderr();
+                $pigzBackupStream->drainStderr();
 
                 $read  = [];
                 $write = [];
@@ -250,6 +260,10 @@ final class StreamPipeline
 
             return $uploadResult;
         } catch (\Throwable $e) {
+            if ($e instanceof BackupTimeoutException) {
+                $e = $this->withStderr($e, $dumpStream, $pigzBackupStream);
+            }
+
             // Best-effort cleanup: abort multipart and terminate processes.
             $this->uploader->abort($session);
             $this->killProcess($dumpProc);
@@ -281,6 +295,29 @@ final class StreamPipeline
         $idleTimeout = (int) $this->config->get('stream-backup.timeouts.idle_timeout', 0);
 
         return new TimeoutGuard($maxRuntime, $idleTimeout);
+    }
+
+    /**
+     * Adds what the processes wrote to stderr to a timeout error, which would
+     * otherwise say only that the backup stalled. Keeps the exception type,
+     * because RunBackupJob derives the TimedOut status from it.
+     */
+    private function withStderr(BackupTimeoutException $e, ProcessBackupStream ...$streams): BackupTimeoutException
+    {
+        $details = '';
+
+        foreach ($streams as $stream) {
+            $stream->drainStderr();
+            $stderr = trim($stream->stderr());
+
+            if ($stderr !== '') {
+                // The end is the useful part. mb_scrub() repairs a character
+                // cut in half, which the error_message column would reject.
+                $details .= sprintf(' %s stderr: %s', $stream->label(), mb_scrub(substr($stderr, -self::MAX_STDERR_IN_ERROR), 'UTF-8'));
+            }
+        }
+
+        return $details === '' ? $e : new ($e::class)($e->getMessage() . $details, 0, $e);
     }
 
     /**

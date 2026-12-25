@@ -27,6 +27,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - **Re-queued backups stay on their own connection and queue** when all slots are busy, instead of moving to the app's default queue. ([#65](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/65))
 - **One backup can no longer run in two workers at once.** A job delivered a second time goes back to the queue until the first worker's lock expires. ([#65](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/65))
 - **MySQL credentials with special characters work.** Passwords containing `#` or a backslash, or with leading or trailing spaces, could fail with "Access denied". ([#69](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/69))
+- **A backup no longer hangs when the dump tool prints a lot of warnings before any data.** More than 64 KB on stderr blocked the dump until `timeouts.idle_timeout` ended the backup as stalled. The same applied to the compressor. Timeout errors now also include the end of what both processes wrote to stderr. ([#79](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/79))
 
 **MySQL restore**
 
