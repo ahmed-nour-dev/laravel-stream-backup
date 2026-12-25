@@ -26,6 +26,7 @@ use Ahmednour\StreamBackup\Support\TimeoutGuard;
 use Carbon\CarbonImmutable;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -64,6 +65,7 @@ class RunBackupJob implements ShouldQueue
         BackupVerifier $verifier,
         PreflightChecker $preflightChecker,
         Config $config,
+        CacheRepository $cache,
     ): void {
         // SIGTERM handling: Supervisor sends SIGTERM on graceful stop. We
         // mark the backup as Aborted and let `finally` release the slot.
@@ -75,17 +77,59 @@ class RunBackupJob implements ShouldQueue
             });
         }
 
-        try {
-            $token = $semaphore->acquire();
-        } catch (LockTimeoutException $e) {
-            // Mutex contention — re-queue gracefully instead of burning a retry.
-            static::dispatch($this->context)->delay(now()->addMinutes(5));
+        // Independent of Laravel's queue $timeout (0/unlimited above):
+        // a per-tenant BackupContext::$timeoutSeconds override wins over
+        // the global stream-backup.timeouts.max_runtime default.
+        $maxRuntime = $this->context->timeoutSeconds > 0
+            ? $this->context->timeoutSeconds
+            : (int) $config->get('stream-backup.timeouts.max_runtime', 0);
+
+        // A queue connection whose `retry_after` is shorter than the backup
+        // hands this job to a second worker while the first is still running
+        // it. Both would write to the same remote path.
+        $lockKey = 'stream_backup:run_lock:' . $this->context->attemptGroupId;
+        $lockTtl = max($maxRuntime + 300, (int) $config->get('stream-backup.queue.slot_ttl', 21600));
+        $runLock = $cache->lock($lockKey, $lockTtl);
+        $releaseRunLock = static function () use ($cache, $lockKey, $runLock): void {
+            // Before the lock: once it is free, another worker may store its own.
+            $cache->forget($lockKey . ':expires_at');
+            $runLock->release();
+        };
+
+        if (! $runLock->get()) {
+            // The holder is either still running or was killed without
+            // releasing the lock. Returning would ack the job and lose the
+            // retry in the second case, so hand it back until the lock has
+            // expired. By then it is a no-op if the backup completed.
+            $expiresAt = (int) $cache->get($lockKey . ':expires_at', now()->getTimestamp() + $lockTtl);
+            $delay     = max(60, $expiresAt - now()->getTimestamp() + 5);
+
+            Log::warning('stream-backup: backup is already running in another worker, released back to the queue', [
+                'attempt_group_id' => $this->context->attemptGroupId,
+                'retry_in_seconds' => $delay,
+            ]);
+            $this->release($delay);
             return;
         }
 
+        try {
+            $cache->put($lockKey . ':expires_at', now()->getTimestamp() + $lockTtl, $lockTtl);
+            $token = $semaphore->acquire();
+        } catch (LockTimeoutException) {
+            $token = null; // Mutex contention: treat it like a busy slot.
+        } catch (\Throwable $e) {
+            $releaseRunLock();
+            throw $e;
+        }
+
         if ($token === null) {
-            // All slots busy — re-queue with a delay so we don't hammer Redis.
-            static::dispatch($this->context)->delay(now()->addMinutes(5));
+            // Re-queue with a delay instead of burning a retry. A new dispatch
+            // doesn't inherit this job's routing, so it has to be set again.
+            $releaseRunLock();
+            static::dispatch($this->context)
+                ->onConnection($this->connection ?? $config->get('stream-backup.queue.connection', 'redis'))
+                ->onQueue($this->queue ?? $config->get('stream-backup.queue.queue', 'backups'))
+                ->delay(now()->addMinutes(5));
             return;
         }
 
@@ -93,13 +137,8 @@ class RunBackupJob implements ShouldQueue
         $attempt = null;
         try {
             $startedAt  = CarbonImmutable::now();
-            // Independent of Laravel's queue $timeout (0/unlimited above):
-            // a per-tenant BackupContext::$timeoutSeconds override wins over
-            // the global stream-backup.timeouts.max_runtime default.
             $timeoutGuard = new TimeoutGuard(
-                maxRuntimeSeconds: $this->context->timeoutSeconds > 0
-                    ? $this->context->timeoutSeconds
-                    : (int) $config->get('stream-backup.timeouts.max_runtime', 0),
+                maxRuntimeSeconds: $maxRuntime,
                 idleTimeoutSeconds: (int) $config->get('stream-backup.timeouts.idle_timeout', 0),
             );
             $dumper     = $dumperFactory->make($this->context->driver);
@@ -283,6 +322,7 @@ class RunBackupJob implements ShouldQueue
             throw $e;
         } finally {
             $semaphore->release($token);
+            $releaseRunLock();
         }
     }
 }

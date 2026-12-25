@@ -231,6 +231,11 @@ return [
     | duration, so the next acquire() reclaims it. (The internal mutex guarding
     | the slot map uses a separate, tiny TTL and is unrelated to this value.)
     |
+    | IMPORTANT: `retry_after` on this queue connection (config/queue.php,
+    | 90 seconds by default) must be longer than timeouts.max_runtime and any
+    | per-tenant `timeout`. Otherwise Laravel hands a running backup to a
+    | second worker. See "Timeouts" in the README.
+    |
     */
     'queue' => [
         'connection'     => env('STREAM_BACKUP_QUEUE_CONNECTION', 'redis'),
