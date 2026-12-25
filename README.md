@@ -11,7 +11,7 @@ Supports **MySQL**, **PostgreSQL**, **SQLite**, and **custom drivers** via the e
 
 **Backup**: The dump process is piped to a compressor (auto-detected: pigz/gzip) which is optionally encrypted, then streamed directly into S3 multipart uploads, SFTP chunked uploads, or local disk. No database-sized temporary file is ever created: the pipeline holds at most one multipart part (default 32 MB) in a bounded `php://temp` buffer, which itself spills to disk past 2 MB. So a 300 GB database and a 3 GB database use roughly the same amount of memory, and roughly the same small, bounded amount of scratch disk space — see [Temporary Disk Usage](#temporary-disk-usage) for exact thresholds.
 
-**Restore**: Backup files are downloaded as a stream from S3, SFTP, or local disk, decrypted (if encrypted), decompressed on the fly, and parsed to restore either full databases or specific tables directly into the target database, with rollback on failure (see [Rollback by engine](#rollback-by-engine)). Each requested table is captured in its own bounded `php://temp` buffer while it's extracted from the dump, so restore disk usage is bounded per table rather than never touching disk — a restore of one very large table can still spill that table's full size to disk. SFTP-sourced restores additionally spool the whole backup file to a temporary stream before parsing begins (a `phpseclib` limitation). See [Temporary Disk Usage](#temporary-disk-usage) for details. Restore picks a parser and restorer from the backup's recorded dump tool: `mysqldump`, plain-format `pg_dump` and `sqlite3 .dump` backups are supported, restoring into a connection of the same engine. A backup whose engine has no restore driver, or doesn't match the target connection, is rejected before anything is downloaded.
+**Restore**: Backup files are downloaded as a stream from S3, SFTP, or local disk, decrypted (if encrypted), decompressed on the fly, and parsed to restore either full databases or specific tables directly into the target database, with rollback on failure (see [Rollback by engine](#rollback-by-engine)). Unlike a backup, **a restore needs temporary disk space of roughly the uncompressed size of the tables being restored**: each table is captured in its own `php://temp` buffer, and all of them are kept until the whole backup has been read, so that a truncated or tampered backup never touches the target database. SFTP-sourced restores additionally spool the whole backup file to a temporary stream before parsing begins (a `phpseclib` limitation). See [Temporary Disk Usage](#temporary-disk-usage) for details. Restore picks a parser and restorer from the backup's recorded dump tool: `mysqldump`, plain-format `pg_dump` and `sqlite3 .dump` backups are supported, restoring into a connection of the same engine. A backup whose engine has no restore driver, or doesn't match the target connection, is rejected before anything is downloaded.
 
 This package is the productised form of the proof-of-concept script [`backup.php`](./backup.php).
 
@@ -25,7 +25,7 @@ While `spatie/laravel-backup` is an excellent and widely used package, it has a 
 | --- | --- | --- |
 | **Backup Process** | Dumps to local disk → Zips on disk → Uploads to S3 | Streams dump to compressor → Streams directly to destination |
 | **Destination Drivers** | S3, local | **S3, SFTP, Local disk** |
-| **Local Disk Required** | Yes (>100% of DB size) | **No database-sized staging** (bounded buffers may spill a few MB to disk — see [Temporary Disk Usage](#temporary-disk-usage)) |
+| **Local Disk Required (backup)** | Yes (>100% of DB size) | **No database-sized staging** (bounded buffers may spill a few MB to disk — see [Temporary Disk Usage](#temporary-disk-usage)) |
 | **Memory Usage** | Variable | **Constant (~32 MB buffer)** |
 | **Encryption** | ❌ No built-in encryption | **AES-256-GCM or XChaCha20-Poly1305** |
 | **Restore Process** | ❌ No built-in restore | Streams from any driver → Decrypts → Decompresses → Imports (MySQL and PostgreSQL backups) |
@@ -238,6 +238,7 @@ For every engine, the whole backup is downloaded, decrypted, decompressed and pa
 - **Data loading.** `COPY ... FROM stdin` blocks are streamed through PDO's `copyFromArray()` (`pgsqlCopyFromArray()` before PHP 8.4) in batches of up to 1,000 rows or 4 MB, so memory stays bounded. The alternative, piping to `psql`, would use a second connection that can't join the transaction and would give up the rollback guarantee.
 - **Ordering.** All tables and data are loaded first; constraints, indexes, foreign keys and triggers are added afterwards, as `pg_dump` itself orders them. Cyclic foreign keys work.
 - **Selective restore** (`--tables=`) refuses a foreign key that crosses the restore boundary, exactly as for MySQL. Tables are dropped without `CASCADE`, so a view that depends on a restored table also aborts the restore instead of being silently dropped.
+- **Partitions and inheritance.** A restore is refused before anything is dropped when a partition (or `INHERITS` child) and its parent on the target are not both being restored. Dropping a partitioned table also drops its partitions, so a partition created after the backup would otherwise be lost, and a partition restored on its own would come back detached from its parent. Restore the parent together with all of its partitions. If the target has a partition that isn't in the backup, run `ALTER TABLE ... DETACH PARTITION` first and attach it again after the restore.
 - **Restored:** tables and their data, owned and identity sequences (with `setval`), defaults, constraints, indexes, triggers, table and column comments, and tables in non-`public` schemas (schemas are created if missing; name them `schema.table` in `--tables`).
 - **Not restored:** functions, types, views, extensions, ownership and privileges (`OWNER TO`, `GRANT`, `REVOKE` are skipped, since the roles may not exist on the target), and sequences not owned by a table. `pg_dump` custom and directory formats (`-F c`, `-F d`) are not supported.
 - **Restore over an existing database.** Types, functions and extensions are not restored, so a table that uses an enum type or a trigger function needs those to exist already. PostgreSQL restore is for restoring over an existing database, not onto a fresh server. A restore that hits a missing type fails and rolls back cleanly.
@@ -558,17 +559,22 @@ restorer (rolls back on failure — shadow tables for MySQL,
 
 ### Temporary Disk Usage
 
-The package's guarantee is **no database-sized temporary files**, not literal zero-byte disk usage. Several stages use bounded `php://temp` streams, which PHP transparently promotes from an in-memory buffer to a real temp file once they exceed a fixed threshold — trading a small, predictable amount of disk I/O for a hard cap on memory use.
+Backup and restore behave differently:
 
-| Stage | Buffer | Spills to disk past | Bounded by |
+- **Backup** creates **no database-sized temporary files**. It uses a small, constant amount of temporary disk, about one `multipart.part_size`, however large the database is.
+- **Restore** needs temporary disk of roughly the **uncompressed size of the tables being restored**. For a full restore that is about the size of the uncompressed dump, which can be several times larger than the backup file.
+
+Both use `php://temp` streams, which PHP moves from memory to a real temp file once they exceed a fixed threshold. This caps memory use, not disk use. The files go to PHP's temporary directory (`sys_temp_dir`, usually `/tmp`), so check the free space there before a large restore.
+
+| Stage | Buffer | Spills to disk past | Maximum size |
 |---|---|---|---|
 | Backup: multipart/chunked part buffer (`StreamPipeline`) | One `php://temp` per upload part | 2 MB (PHP's default) | `multipart.part_size` (default 32 MB) — constant regardless of database size |
-| Restore: per-table buffer (`SqlDumpParser`) | One `php://temp` per requested table | 2 MB (`SqlDumpParser::TEMP_MAX_MEMORY`) | That table's own dump output size — a very large table can spill its full size to disk |
+| Restore: per-table buffers (`SqlDumpParser`, `PgSqlDumpParser`, `SqliteDumpParser`) | One or more `php://temp` per restored table, all open at the same time | 2 MB each (`SqlDumpParser::TEMP_MAX_MEMORY` and its equivalents) | The uncompressed dump size of all restored tables together |
 | Restore: SFTP download (`SftpDownloadDriver`) | One `php://temp` for the entire backup file | 2 MB (PHP's default) | The whole backup file's size — `phpseclib3` has no incremental read API, so the full file is spooled before parsing begins |
 
-`S3DownloadDriver` and `LocalDownloadDriver` stream the backup file directly and never spool it whole; only the per-table `SqlDumpParser` buffer above applies to them.
+`S3DownloadDriver` and `LocalDownloadDriver` stream the backup file directly and never spool it whole; only the per-table buffers above apply to them.
 
-In short: backup-time disk usage is capped at roughly `multipart.part_size` no matter how large the database is. Restore-time disk usage is bounded per table rather than by the full database — but restoring one enormous table, or restoring anything over SFTP, can still write a large amount of temporary data to disk.
+**Why restore keeps every table until the end:** no SQL runs until the whole backup has been downloaded, decrypted, decompressed and parsed. A backup that is truncated, tampered with or fails decryption is therefore rejected before the target database is touched. Restoring only some tables with `--tables=` reduces the disk space needed, because tables that aren't requested are never buffered. An SFTP restore needs space for the compressed backup file as well.
 
 ### Design Patterns
 

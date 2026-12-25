@@ -13,10 +13,10 @@ use Ahmednour\StreamBackup\Tests\TestCase;
  *
  * - Restore supports every database backup supports (MySQL, PostgreSQL
  *   and SQLite), but only into a connection of the same engine.
- * - The package does not use literally zero local disk. It guarantees no
- *   database-sized temporary files; bounded php://temp buffers may still
- *   spill a small, fixed amount of data to disk (see SqlDumpParser and
- *   StreamPipeline).
+ * - The package does not use literally zero local disk. A backup creates no
+ *   database-sized temporary files, only a bounded php://temp part buffer
+ *   (see StreamPipeline). A restore does need disk: about the uncompressed
+ *   size of the restored tables (see RestorePipeline).
  */
 final class DocumentationConsistencyTest extends TestCase
 {
@@ -101,13 +101,25 @@ final class DocumentationConsistencyTest extends TestCase
         self::assertStringContainsString(
             '### Temporary Disk Usage',
             $readme,
-            'README must document the bounded php://temp buffer thresholds under a dedicated section.'
+            'README must document temporary disk usage under a dedicated section.'
         );
 
         self::assertStringContainsString(
-            'no database-sized temporary files',
+            '**Backup** creates **no database-sized temporary files**',
             $readme,
-            'README must state the accurate guarantee: no database-sized temp files, not zero disk usage.'
+            'README must scope the no-database-sized-temp-files guarantee to backups.'
+        );
+
+        self::assertStringContainsString(
+            '**Restore** needs temporary disk of roughly the **uncompressed size of the tables being restored**',
+            $readme,
+            'README must state that restore disk usage grows with the restored tables.'
+        );
+
+        self::assertStringNotContainsString(
+            'disk usage is bounded per table',
+            $readme,
+            'README must not claim restore disk usage is bounded per table: all table buffers are open at once.'
         );
 
         self::assertStringContainsString(

@@ -25,7 +25,7 @@ final class PostgreSQLRestoreIntegrationTest extends TestCase
     use BuildsIntegrationBackups;
     use BuildsPgDumpFixtures;
 
-    private const TABLES = ['sbr_pg_posts', 'sbr_pg_users', 'sbr_pg_other', 'sbr_pg_ident'];
+    private const TABLES = ['sbr_pg_posts', 'sbr_pg_users', 'sbr_pg_other', 'sbr_pg_ident', 'sbr_pg_events', 'sbr_pg_events_2025', 'sbr_pg_events_2026', 'sbr_pg_base', 'sbr_pg_child'];
 
     protected function setUp(): void
     {
@@ -233,6 +233,153 @@ final class PostgreSQLRestoreIntegrationTest extends TestCase
         $this->db()->statement('DELETE FROM sbr_pg_ident WHERE id = 3');
         $this->db()->statement('SELECT setval(pg_get_serial_sequence(\'sbr_pg_ident\', \'id\'), 2, true)');
         self::assertSame($schema($dump), $schema($dumpTable()));
+    }
+
+    public function test_full_restore_is_refused_when_the_target_has_a_newer_partition(): void
+    {
+        $dump = $this->partitionedDump();
+        $this->db()->statement("CREATE TABLE sbr_pg_events_2026 PARTITION OF sbr_pg_events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')");
+        $this->db()->insert("INSERT INTO sbr_pg_events (id, at) VALUES (3, '2026-02-01'), (4, '2026-03-01')");
+
+        $this->assertPartitionGuardRefuses(
+            fn () => $this->restore($dump),
+            '`sbr_pg_events_2026` (not restored) is a partition or child table of `sbr_pg_events` (restored)',
+        );
+
+        self::assertSame([1, 2, 3, 4], $this->eventIds());
+    }
+
+    public function test_restore_of_a_single_partition_is_refused(): void
+    {
+        $dump = $this->partitionedDump();
+
+        $this->assertPartitionGuardRefuses(
+            fn () => $this->restore($dump, ['sbr_pg_events_2025'], true),
+            '`sbr_pg_events_2025` (restored) is a partition or child table of `sbr_pg_events` (not restored)',
+        );
+
+        self::assertSame([1, 2], $this->eventIds());
+    }
+
+    public function test_restore_of_a_partitioned_parent_alone_is_refused(): void
+    {
+        $dump = $this->partitionedDump();
+
+        $this->assertPartitionGuardRefuses(
+            fn () => $this->restore($dump, ['sbr_pg_events'], true),
+            '`sbr_pg_events_2025` (not restored) is a partition or child table of `sbr_pg_events` (restored)',
+        );
+
+        self::assertSame([1, 2], $this->eventIds());
+    }
+
+    public function test_restore_of_a_plain_inheritance_child_alone_is_refused(): void
+    {
+        $this->db()->statement('CREATE TABLE sbr_pg_base (id integer)');
+        $this->db()->statement('CREATE TABLE sbr_pg_child (extra text) INHERITS (sbr_pg_base)');
+        $this->db()->insert("INSERT INTO sbr_pg_child (id, extra) VALUES (1, 'keep')");
+
+        $dump = "-- Name: sbr_pg_child; Type: TABLE; Schema: public; Owner: postgres\n\n"
+            . "CREATE TABLE public.sbr_pg_child (\n    id integer,\n    extra text\n);\n";
+
+        $this->assertPartitionGuardRefuses(
+            fn () => $this->restore($dump, ['sbr_pg_child'], true),
+            '`sbr_pg_child` (restored) is a partition or child table of `sbr_pg_base` (not restored)',
+        );
+
+        self::assertSame(1, $this->db()->table('sbr_pg_base')->count());
+    }
+
+    public function test_restore_of_a_parent_with_all_its_partitions_works(): void
+    {
+        $dump = $this->partitionedDump();
+        $this->db()->statement('DELETE FROM sbr_pg_events');
+
+        $this->restore($dump, ['sbr_pg_events', 'sbr_pg_events_2025'], true);
+
+        // Reading through the parent proves the partition was re-attached.
+        self::assertSame([1, 2], $this->eventIds());
+    }
+
+    public function test_an_unrelated_partitioned_table_does_not_block_a_restore(): void
+    {
+        $this->partitionedDump();
+
+        $result = $this->restore($this->pgDump());
+
+        self::assertEqualsCanonicalizing(['sbr_pg_users', 'sbr_pg_posts'], $result->tablesRestored);
+        self::assertSame([1, 2], $this->eventIds());
+    }
+
+    private function assertPartitionGuardRefuses(callable $restore, string $expected): void
+    {
+        try {
+            $restore();
+            self::fail('Expected the partition boundary guard to refuse.');
+        } catch (RestoreFailedException $e) {
+            self::assertStringContainsString('partition or inheritance relationship crossing the restore boundary', $e->getMessage());
+            self::assertStringContainsString($expected, $e->getMessage());
+        }
+    }
+
+    /**
+     * Creates a partitioned table holding ids 1 and 2, and returns pg_dump 16
+     * style output for it.
+     */
+    private function partitionedDump(): string
+    {
+        $this->db()->statement('CREATE TABLE sbr_pg_events (id integer NOT NULL, at date NOT NULL) PARTITION BY RANGE (at)');
+        $this->db()->statement("CREATE TABLE sbr_pg_events_2025 PARTITION OF sbr_pg_events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')");
+        $this->db()->insert("INSERT INTO sbr_pg_events (id, at) VALUES (1, '2025-02-01'), (2, '2025-03-01')");
+
+        return <<<'SQL'
+            --
+            -- Name: sbr_pg_events; Type: TABLE; Schema: public; Owner: postgres
+            --
+
+            CREATE TABLE public.sbr_pg_events (
+                id integer NOT NULL,
+                at date NOT NULL
+            )
+            PARTITION BY RANGE (at);
+
+
+            --
+            -- Name: sbr_pg_events_2025; Type: TABLE; Schema: public; Owner: postgres
+            --
+
+            CREATE TABLE public.sbr_pg_events_2025 (
+                id integer NOT NULL,
+                at date NOT NULL
+            );
+
+
+            --
+            -- Name: sbr_pg_events_2025; Type: TABLE ATTACH; Schema: public; Owner: postgres
+            --
+
+            ALTER TABLE ONLY public.sbr_pg_events ATTACH PARTITION public.sbr_pg_events_2025 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+
+
+            --
+            -- Data for Name: sbr_pg_events_2025; Type: TABLE DATA; Schema: public; Owner: postgres
+            --
+
+            COPY public.sbr_pg_events_2025 (id, at) FROM stdin;
+            1	2025-02-01
+            2	2025-03-01
+            \.
+
+
+            SQL;
+    }
+
+    /**
+     * @return int[]
+     */
+    private function eventIds(): array
+    {
+        return $this->db()->table('sbr_pg_events')->orderBy('id')->pluck('id')->map(fn ($i) => (int) $i)->all();
     }
 
     /**
