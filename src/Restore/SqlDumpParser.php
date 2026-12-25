@@ -31,9 +31,24 @@ use LogicException;
  *   -- Table structure for table `xxx`   ← start of DDL block
  *   -- Dumping data for table `xxx`      ← start of DML block
  *   -- Table structure for table `yyy`   ← end of current table, start of next
+ *
+ * View, routine and event sections belong to no table. mysqldump writes them
+ * between and after the table sections, so without their own markers they
+ * would leak into whichever table came before them. A full restore collects
+ * them, in dump order, under POST_TABLES_KEY; a selective restore drops them,
+ * so restoring one table never replaces a live view or routine. Triggers stay
+ * with their table.
  */
 final class SqlDumpParser implements DumpParser
 {
+    /**
+     * Key of the block holding the view, routine and event sections in the
+     * map returned by finish(). Only present on a full restore of a dump that
+     * has such sections. It is not a table: TableRestorer runs it after every
+     * table has been restored.
+     */
+    public const POST_TABLES_KEY = '__sbr_post_tables__';
+
     /**
      * Regex matching the mysqldump "Table structure" comment.
      * Captures the table name (with or without backtick quoting).
@@ -44,6 +59,18 @@ final class SqlDumpParser implements DumpParser
      * Regex matching the mysqldump "Dumping data" comment.
      */
     private const TABLE_DATA_PATTERN = '/^-- Dumping data for table `?([^`]+)`?\s*$/';
+
+    /**
+     * Regex matching the start of a section that belongs to no table: views
+     * (the placeholder and the final definition), routines and events.
+     */
+    private const OTHER_SECTION_PATTERN = '/^-- (?:Temporary (?:view|table) structure for view|Final view structure for view|Dumping (?:routines|events) for database) /';
+
+    /**
+     * Regex matching the dump header's `SET TIME_ZONE='+00:00'`, which
+     * mysqldump writes unless it ran with --skip-tz-utc.
+     */
+    private const TIME_ZONE_PATTERN = '/\bSET\s+TIME_ZONE\s*=\s*\'([A-Za-z0-9_+:\/\-]+)\'/i';
 
     /**
      * Regex matching a `CONSTRAINT ... FOREIGN KEY (...) REFERENCES parent`
@@ -82,6 +109,12 @@ final class SqlDumpParser implements DumpParser
      * fresh target).
      */
     private ?string $fkScanTable = null;
+
+    /** Whether we are still in the dump header, before the first section. */
+    private bool $inHeader = true;
+
+    /** Session time zone set by the dump header, if any. */
+    private ?string $dumpTimeZone = null;
 
     /** Whether we found at least one table marker so far. */
     private bool $foundAnyTable = false;
@@ -139,7 +172,8 @@ final class SqlDumpParser implements DumpParser
     /**
      * Finalize parsing once the source stream has ended: flush any trailing
      * partial line, validate the result, and return the extracted table
-     * blocks rewound and ready for reading.
+     * blocks rewound and ready for reading. A full restore may also contain
+     * a POST_TABLES_KEY block.
      *
      * @return array<string, resource> Map of table_name => php://temp stream
      *                                 containing the full SQL block for that table
@@ -201,6 +235,7 @@ final class SqlDumpParser implements DumpParser
         if (preg_match(self::TABLE_STRUCTURE_PATTERN, $trimmedLine, $matches) === 1) {
             $tableName = $matches[1];
             $this->foundAnyTable = true;
+            $this->inHeader = false;
             $this->fkScanTable = $tableName;
 
             if ($this->selectAll || isset($this->requestedLookup[$tableName])) {
@@ -220,6 +255,21 @@ final class SqlDumpParser implements DumpParser
             }
 
             return;
+        }
+
+        // Detect view, routine and event sections, which end the current table.
+        if (preg_match(self::OTHER_SECTION_PATTERN, $trimmedLine) === 1) {
+            $this->inHeader = false;
+            $this->fkScanTable = null;
+            $this->currentTable = $this->selectAll ? self::POST_TABLES_KEY : null;
+
+            if ($this->selectAll && ! isset($this->buffers[self::POST_TABLES_KEY])) {
+                $this->buffers[self::POST_TABLES_KEY] = fopen('php://temp/maxmemory:' . self::TEMP_MAX_MEMORY, 'r+b');
+            }
+        }
+
+        if ($this->inHeader && preg_match(self::TIME_ZONE_PATTERN, $trimmedLine, $matches) === 1) {
+            $this->dumpTimeZone = $matches[1];
         }
 
         // Detect "Dumping data for table `xxx`" markers.
@@ -259,6 +309,17 @@ final class SqlDumpParser implements DumpParser
                 fclose($buf);
             }
         }
+    }
+
+    /**
+     * The session time zone the dump's TIMESTAMP values are written in, as
+     * set by its header ('+00:00' for a default mysqldump). Null when the
+     * header sets none, i.e. the dump was taken with --skip-tz-utc and its
+     * values are in the source server's own time zone.
+     */
+    public function dumpTimeZone(): ?string
+    {
+        return $this->dumpTimeZone;
     }
 
     /**

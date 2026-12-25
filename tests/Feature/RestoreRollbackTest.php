@@ -115,10 +115,12 @@ final class RestoreRollbackTest extends TestCase
             . "INSERT INTO `customers` (`id`, `name`) VALUES (1, 'restored-customer');\n"
         );
 
-        // orders block succeeds up to the final INSERT, which uses a literal
-        // string for a DECIMAL column → MySQL error 1366, which is NOT in the
-        // default skippable_error_codes list, so it throws and triggers
-        // rollbackShadows() for every table processed so far.
+        // orders block succeeds up to the final INSERT, which repeats a primary
+        // key → MySQL error 1062, which is NOT in the default
+        // skippable_error_codes list, so it throws and triggers
+        // rollbackShadows() for every table processed so far. (A badly typed
+        // value would not do: like mysqldump's own header, the restore runs
+        // without strict mode, where that is only a warning.)
         $ordersBlock = $this->buffer(
             "DROP TABLE IF EXISTS `orders`;\n"
             . "CREATE TABLE `orders` (\n"
@@ -131,7 +133,7 @@ final class RestoreRollbackTest extends TestCase
             . "  CONSTRAINT `fk_orders_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`)\n"
             . ") ENGINE=InnoDB;\n"
             . "INSERT INTO `orders` (`id`, `customer_id`, `total`, `status`) VALUES (1, 1, 200.00, 'shipped');\n"
-            . "INSERT INTO `orders` (`id`, `customer_id`, `total`, `status`) VALUES (2, 1, 'not-a-decimal', 'x');\n"
+            . "INSERT INTO `orders` (`id`, `customer_id`, `total`, `status`) VALUES (1, 1, 300.00, 'x');\n"
         );
 
         $restorer = new TableRestorer($this->app->make(Config::class));
@@ -142,9 +144,9 @@ final class RestoreRollbackTest extends TestCase
                 'mysql_test',
                 microtime(true),
             );
-            self::fail('Expected RestoreFailedException from the malformed orders INSERT.');
+            self::fail('Expected RestoreFailedException from the duplicate orders INSERT.');
         } catch (RestoreFailedException $e) {
-            // Expected: the 1366 error is non-skippable, so rollback fired.
+            // Expected: the 1062 error is non-skippable, so rollback fired.
         }
 
         // --- Assert both tables reverted to their originals ----------------

@@ -40,6 +40,25 @@ INSERT INTO `orders` VALUES (1);
 
 SQL;
 
+    private const DUMP_WITH_VIEWS = <<<'SQL'
+-- Table structure for table `customers`
+CREATE TABLE `customers` (`id` INT);
+-- Temporary view structure for view `orders_summary`
+CREATE VIEW `orders_summary` AS SELECT 1;
+-- Table structure for table `orders`
+CREATE TABLE `orders` (`id` INT);
+-- Dumping data for table `orders`
+INSERT INTO `orders` VALUES (1);
+CREATE TRIGGER orders_bi;
+-- Dumping events for database 'shop'
+CREATE EVENT e1;
+-- Dumping routines for database 'shop'
+CREATE FUNCTION f1;
+-- Final view structure for view `orders_summary`
+CREATE VIEW `orders_summary` AS SELECT 2;
+
+SQL;
+
     public function test_feed_in_a_single_chunk_extracts_all_tables(): void
     {
         $parser = new SqlDumpParser([]);
@@ -108,6 +127,75 @@ SQL;
         $blocks = $parser->finish();
 
         self::assertStringContainsString('CREATE TABLE `customers`', stream_get_contents($blocks['customers']));
+    }
+
+    public function test_selective_restore_drops_view_routine_and_event_sections(): void
+    {
+        $parser = new SqlDumpParser(['customers', 'orders']);
+        $parser->feed(self::DUMP_WITH_VIEWS);
+        $blocks = $parser->finish();
+
+        self::assertSame(['customers', 'orders'], array_keys($blocks));
+        foreach ($blocks as $block) {
+            self::assertStringNotContainsString('orders_summary', stream_get_contents($block));
+        }
+    }
+
+    public function test_full_restore_collects_views_routines_and_events_in_dump_order(): void
+    {
+        $parser = new SqlDumpParser([]);
+        $parser->feed(self::DUMP_WITH_VIEWS);
+        $blocks = $parser->finish();
+
+        self::assertStringNotContainsString('orders_summary', stream_get_contents($blocks['customers']));
+        self::assertStringContainsString('CREATE TRIGGER orders_bi', stream_get_contents($blocks['orders']));
+        self::assertSame(
+            "-- Temporary view structure for view `orders_summary`\n"
+            . "CREATE VIEW `orders_summary` AS SELECT 1;\n"
+            . "-- Dumping events for database 'shop'\n"
+            . "CREATE EVENT e1;\n"
+            . "-- Dumping routines for database 'shop'\n"
+            . "CREATE FUNCTION f1;\n"
+            . "-- Final view structure for view `orders_summary`\n"
+            . "CREATE VIEW `orders_summary` AS SELECT 2;\n",
+            stream_get_contents($blocks[SqlDumpParser::POST_TABLES_KEY]),
+        );
+    }
+
+    public function test_mariadb_view_placeholder_marker_is_recognised(): void
+    {
+        $parser = new SqlDumpParser(['customers']);
+        $parser->feed("-- Table structure for table `customers`\n-- Temporary table structure for view `v`\nCREATE VIEW v;\n");
+
+        self::assertStringNotContainsString('CREATE VIEW', stream_get_contents($parser->finish()['customers']));
+    }
+
+    public function test_no_post_tables_block_without_views_routines_or_events(): void
+    {
+        $parser = new SqlDumpParser([]);
+        $parser->feed(self::DUMP);
+
+        self::assertArrayNotHasKey(SqlDumpParser::POST_TABLES_KEY, $parser->finish());
+    }
+
+    public function test_reads_the_time_zone_from_the_dump_header(): void
+    {
+        $parser = new SqlDumpParser([]);
+        $parser->feed("/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;\n/*!40103 SET TIME_ZONE='+00:00' */;\n" . self::DUMP);
+        $parser->finish();
+
+        self::assertSame('+00:00', $parser->dumpTimeZone());
+    }
+
+    public function test_time_zone_is_null_without_a_header_directive(): void
+    {
+        // As with --skip-tz-utc. Anything after the first section is data or
+        // a routine body, not the header.
+        $parser = new SqlDumpParser([]);
+        $parser->feed("/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;\n" . self::DUMP . "SET TIME_ZONE='+09:00';\n");
+        $parser->finish();
+
+        self::assertNull($parser->dumpTimeZone());
     }
 
     public function test_extracts_fk_edge_from_a_create_table_statement(): void
