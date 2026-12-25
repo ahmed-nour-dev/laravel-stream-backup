@@ -128,6 +128,17 @@ return [
                 // Backward compat: checks STREAM_BACKUP_MYSQLDUMP first
                 'binary' => env('STREAM_BACKUP_MYSQLDUMP_BINARY',
                                 env('STREAM_BACKUP_MYSQLDUMP', 'mysqldump')),
+
+                // Also back up stored procedures and functions (--routines)
+                // and scheduled events (--events). mysqldump leaves both out
+                // by default. Off here too, because the backup user needs
+                // extra privileges: SHOW_ROUTINE (MySQL 8.0.20+) or SELECT on
+                // mysql.proc (MySQL 5.7, MariaDB) for routines, EVENT for
+                // events. Without the routines privilege mysqldump skips them
+                // and still succeeds, so check the first backup. See "Stored
+                // procedures, functions and events" in the README.
+                'include_routines' => (bool) env('STREAM_BACKUP_MYSQL_ROUTINES', false),
+                'include_events'   => (bool) env('STREAM_BACKUP_MYSQL_EVENTS', false),
             ],
             'pgsql' => [
                 'binary' => env('STREAM_BACKUP_PGDUMP_BINARY', 'pg_dump'),
@@ -232,6 +243,11 @@ return [
     | duration, so the next acquire() reclaims it. (The internal mutex guarding
     | the slot map uses a separate, tiny TTL and is unrelated to this value.)
     |
+    | IMPORTANT: `retry_after` on this queue connection (config/queue.php,
+    | 90 seconds by default) must be longer than timeouts.max_runtime and any
+    | per-tenant `timeout`. Otherwise Laravel hands a running backup to a
+    | second worker. See "Timeouts" in the README.
+    |
     */
     'queue' => [
         'connection'     => env('STREAM_BACKUP_QUEUE_CONNECTION', 'redis'),
@@ -287,8 +303,8 @@ return [
     |       - cron:         uses `stale_multipart.cron` (raw expression)
     |
     |   stale_multipart.stale_hours:
-    |       Hours a multipart upload may remain in 'Uploading' before it is
-    |       considered stale and aborted. Floored at 1.
+    |       Hours a multipart upload may go without uploading a part before it
+    |       is considered stale and aborted. Floored at 1.
     |
     |   reconcile.frequency:  'hourly' | 'everyMinutes' | 'cron'
     |       - everyMinutes: uses `reconcile.minutes`

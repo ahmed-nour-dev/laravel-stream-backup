@@ -33,12 +33,16 @@ final class MySQLCredentialFile
             throw new \RuntimeException('Unable to allocate a temp file for MySQL credentials.');
         }
 
+        // Unquoted, MySQL option files treat `#` as a comment, `\` as an
+        // escape, and strip surrounding whitespace.
+        $quote = static fn (string $value): string => '"' . addcslashes($value, "\\\"\n\r") . '"';
+
         $contents = sprintf(
             "[client]\nhost=%s\nport=%d\nuser=%s\npassword=%s\n",
-            $credentials->host,
+            $quote($credentials->host),
             $credentials->port,
-            $credentials->username,
-            $credentials->password,
+            $quote($credentials->username),
+            $quote($credentials->password),
         );
 
         file_put_contents($path, $contents);

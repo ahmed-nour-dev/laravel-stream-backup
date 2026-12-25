@@ -11,8 +11,8 @@ use Ahmednour\StreamBackup\Exceptions\CleanupFailedException;
 use Ahmednour\StreamBackup\Jobs\BackupCleanupJob;
 use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Support\BackupReconciler;
-use Ahmednour\StreamBackup\Support\BackupVerifier;
 use Ahmednour\StreamBackup\Support\PreflightChecker;
+use Ahmednour\StreamBackup\Support\SftpConnectionFactory;
 use Ahmednour\StreamBackup\Tests\TestCase;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Filesystem\Filesystem;
@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Mockery;
+use phpseclib3\Net\SFTP;
 
 /**
  * Regression tests for issue #55: retention cleanup must never fail
@@ -231,9 +232,93 @@ final class BackupCleanupJobTest extends TestCase
             'started_at'       => CarbonImmutable::now()->subHour(),
         ]);
 
-        $reconciler = new BackupReconciler($this->app->make(BackupVerifier::class));
+        $reconciler = $this->app->make(BackupReconciler::class);
 
         self::assertFalse($reconciler->cleanupOrphan($backup));
         Log::shouldHaveReceived('warning')->once();
+    }
+
+    private function useSftpDestination(SFTP $sftp): void
+    {
+        $this->app['config']->set('stream-backup.destination', ['driver' => 'sftp', 'root' => '/srv/backups/']);
+
+        $this->app->instance(SftpConnectionFactory::class, new class($this->app['config'], $sftp) extends SftpConnectionFactory {
+            public function __construct(\Illuminate\Contracts\Config\Repository $config, private readonly SFTP $sftp)
+            {
+                parent::__construct($config);
+            }
+
+            public function connect(): SFTP
+            {
+                return $this->sftp;
+            }
+        });
+    }
+
+    public function test_sftp_backups_are_deleted_from_the_sftp_server_not_the_disk(): void
+    {
+        $sftp = $this->createMock(SFTP::class);
+        $sftp->expects(self::once())->method('delete')->with('/srv/backups/db/old.sql.gz', false)->willReturn(true);
+        $this->useSftpDestination($sftp);
+
+        $this->makeCompleted('db/today.sql.gz', 0);
+        $old = $this->makeCompleted('db/old.sql.gz', 1);
+
+        $this->runJob();
+
+        self::assertNull(Backup::find($old->id));
+        self::assertFileExists($this->root . '/db/old.sql.gz', 'The Laravel disk must not be touched.');
+    }
+
+    public function test_an_already_missing_sftp_file_counts_as_deleted(): void
+    {
+        $sftp = $this->createMock(SFTP::class);
+        $sftp->method('delete')->willReturn(false);
+        $sftp->method('file_exists')->willReturn(false);
+        $sftp->method('getLastSFTPError')->willReturn('NET_SFTP_STATUS_NO_SUCH_FILE: No such file');
+        $this->useSftpDestination($sftp);
+
+        $this->makeCompleted('db/today.sql.gz', 0);
+        $old = $this->makeCompleted('db/old.sql.gz', 1);
+
+        $this->runJob();
+
+        self::assertNull(Backup::find($old->id));
+    }
+
+    /**
+     * phpseclib's file_exists() is false for a dropped connection too, which
+     * must not be mistaken for "already deleted".
+     *
+     * @dataProvider failedSftpDeletes
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('failedSftpDeletes')]
+    public function test_a_failed_sftp_delete_keeps_the_row(bool $stillExists, string $error): void
+    {
+        $sftp = $this->createMock(SFTP::class);
+        $sftp->method('delete')->willReturn(false);
+        $sftp->method('file_exists')->willReturn($stillExists);
+        $sftp->method('getLastSFTPError')->willReturn($error);
+        $this->useSftpDestination($sftp);
+
+        $this->makeCompleted('db/today.sql.gz', 0);
+        $old = $this->makeCompleted('db/old.sql.gz', 1);
+
+        try {
+            $this->runJob();
+            self::fail('Expected CleanupFailedException');
+        } catch (CleanupFailedException) {
+            self::assertNotNull(Backup::find($old->id));
+        }
+
+        self::assertFalse($this->app->make(BackupReconciler::class)->cleanupOrphan($old));
+    }
+
+    public static function failedSftpDeletes(): array
+    {
+        return [
+            'permission denied'  => [true, 'NET_SFTP_STATUS_PERMISSION_DENIED: Permission denied'],
+            'dropped connection' => [false, ''],
+        ];
     }
 }

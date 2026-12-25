@@ -7,6 +7,8 @@ namespace Ahmednour\StreamBackup\Tests\Integration\Uploaders;
 use Ahmednour\StreamBackup\DTOs\BackupContext;
 use Ahmednour\StreamBackup\Enums\BackupStatus;
 use Ahmednour\StreamBackup\Support\BackupVerifier;
+use Ahmednour\StreamBackup\Support\RemoteObjectDeleter;
+use Ahmednour\StreamBackup\Support\SftpConnectionFactory;
 use Ahmednour\StreamBackup\Tests\Support\BuildsIntegrationBackups;
 use Ahmednour\StreamBackup\Tests\TestCase;
 use Illuminate\Support\Facades\DB;
@@ -127,12 +129,6 @@ final class SftpIntegrationTest extends TestCase
 
         $context = new BackupContext(
             tenantId:       null,
-            // Distinct databaseName from the round-trip tests above/below:
-            // BackupPathBuilder's path only has second-level timestamp
-            // precision, and SftpChunkedUploader::initiate() opens the
-            // remote path with SFTP::RESUME (append, not truncate) — two
-            // tests landing on the identical path in the same second would
-            // silently concatenate their content instead of overwriting it.
             databaseName:   'sbr_sftp_it_db_checksum_match',
             connectionName: 'sqlite_sftp_it',
             disk:           'sftp_unused',
@@ -195,6 +191,50 @@ final class SftpIntegrationTest extends TestCase
 
         $plaintext = $this->downloadAndDecompress($backup);
         self::assertStringContainsString('sbr-sftp-round-trip-marker', $plaintext);
+    }
+
+    /**
+     * A worker killed mid-upload leaves a .part file, and an attempt that
+     * failed verification leaves a file at the final path. A retry has to
+     * replace both, which needs a real server: SFTP v3 rename() refuses to
+     * overwrite.
+     */
+    public function test_a_retry_replaces_files_left_by_earlier_attempts_and_retention_deletes_the_result(): void
+    {
+        $this->app['config']->set('stream-backup.full_checksum_verification', true);
+
+        $context = new BackupContext(
+            tenantId:       null,
+            databaseName:   'sbr_sftp_it_db_retry',
+            connectionName: 'sqlite_sftp_it',
+            disk:           'sftp_unused',
+            driver:         'sqlite',
+        );
+
+        $backup = $this->runBackupSync($context);
+        self::assertSame(BackupStatus::Completed, $backup->status, (string) $backup->error_message);
+
+        $connections = $this->app->make(SftpConnectionFactory::class);
+        $remotePath  = $connections->resolvePath($backup->path);
+        $sftp        = $connections->connect();
+        self::assertFalse($sftp->file_exists($remotePath . '.part'));
+
+        $sftp->put($remotePath, 'corrupt object from an earlier attempt');
+        $sftp->put($remotePath . '.part', 'partial upload from a killed worker');
+        $backup->forceFill(['status' => BackupStatus::Failed->value])->save();
+
+        $backup = $this->runBackupSync($context);
+
+        self::assertSame(BackupStatus::Completed, $backup->status, (string) $backup->error_message);
+        self::assertStringContainsString('sbr-sftp-round-trip-marker', $this->downloadAndDecompress($backup));
+        self::assertFalse($connections->connect()->file_exists($remotePath . '.part'));
+
+        $deleter = $this->app->make(RemoteObjectDeleter::class);
+        $deleter->delete($backup);
+        self::assertFalse($connections->connect()->file_exists($remotePath));
+
+        // Deleting an already-missing file is a success, not an error.
+        $deleter->delete($backup);
     }
 
     private function sftpConfigured(): bool

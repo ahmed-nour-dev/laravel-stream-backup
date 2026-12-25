@@ -7,6 +7,7 @@ namespace Ahmednour\StreamBackup\Encryption;
 use Ahmednour\StreamBackup\Contracts\BackupStream;
 use Ahmednour\StreamBackup\Contracts\EncryptionDriver;
 use Ahmednour\StreamBackup\Contracts\VerifiesMagicBytes;
+use Ahmednour\StreamBackup\Exceptions\BackupVerificationException;
 use Ahmednour\StreamBackup\Exceptions\InvalidConfigException;
 use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Streams\SodiumDecryptionStream;
@@ -68,7 +69,7 @@ final class SodiumDriver implements EncryptionDriver, VerifiesMagicBytes
     public function verifyMagicBytes(string $magic, Backup $backup): void
     {
         if (strlen($magic) < 1 || $magic[0] !== "\x02") {
-            throw new \RuntimeException(sprintf(
+            throw new BackupVerificationException(sprintf(
                 'Backup %s is encrypted with sodium but does not start with the expected version byte; the object is likely corrupt.',
                 $backup->path,
             ));

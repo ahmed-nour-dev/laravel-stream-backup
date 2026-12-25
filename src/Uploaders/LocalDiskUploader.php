@@ -69,24 +69,29 @@ final class LocalDiskUploader implements UploadDriver
         $fullPath = $this->resolvePath($metadata->path);
         $this->ensureDirectoryExists(dirname($fullPath));
 
+        // Stage into a .part file so a worker killed mid-stream never leaves
+        // a partial backup at the final path. 'wb' truncates a stale one.
+        $partPath = $fullPath . '.part';
+
         // Create the file owner-only from the start: with a plain fopen() + chmod(),
         // another local account could open it in between and keep reading.
         $umask = umask(0077);
 
         try {
-            $handle = fopen($fullPath, 'wb');
+            $handle = fopen($partPath, 'wb');
         } finally {
             umask($umask);
         }
 
         if (! is_resource($handle)) {
-            throw new PipelineException("Cannot open local path for writing: {$fullPath}");
+            throw new PipelineException("Cannot open local path for writing: {$partPath}");
         }
 
-        // Also covers a file left behind by an earlier attempt, which keeps its old mode.
-        @chmod($fullPath, $this->fileMode);
+        // Also covers a .part left behind by an earlier attempt, which keeps its
+        // old mode. complete() renames the file, so the final path gets this mode.
+        @chmod($partPath, $this->fileMode);
 
-        return new LocalWriteSession($handle, $fullPath, $metadata);
+        return new LocalWriteSession($handle, $fullPath, $partPath, $metadata);
     }
 
     public function uploadChunk(WriteSession $session, int $chunkNumber, $body, int $size): void
@@ -103,15 +108,30 @@ final class LocalDiskUploader implements UploadDriver
     public function complete(WriteSession $session): UploadResult
     {
         assert($session instanceof LocalWriteSession);
-        fclose($session->handle);
+
+        $flushed = fflush($session->handle);
+        $closed  = fclose($session->handle);
+        if (! $flushed || ! $closed) {
+            throw new PipelineException("Failed to flush local backup file: {$session->partPath}");
+        }
+
+        if (! rename($session->partPath, $session->localPath)) {
+            throw new PipelineException("Failed to move '{$session->partPath}' to '{$session->localPath}'.");
+        }
+
         return $this->buildResult($session);
     }
 
     public function abort(WriteSession $session): void
     {
         assert($session instanceof LocalWriteSession);
-        fclose($session->handle);
-        @unlink($session->localPath);
+
+        // complete() may already have closed the handle before failing.
+        if (is_resource($session->handle)) {
+            fclose($session->handle);
+        }
+
+        @unlink($session->partPath);
     }
 
     private function buildResult(LocalWriteSession $session): UploadResult
