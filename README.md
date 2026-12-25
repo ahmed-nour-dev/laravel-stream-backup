@@ -224,6 +224,13 @@ A failed restore is rolled back, but how depends on the engine. MySQL commits au
 
 For every engine, the whole backup is downloaded, decrypted, decompressed and parsed **before any SQL runs**. A backup that is truncated, tampered with or fails decryption is rejected before the target database is touched.
 
+#### MySQL restore
+
+- **Session state.** Data is loaded with the time zone set in the dump's header (UTC for a default `mysqldump`) and with `sql_mode = NO_AUTO_VALUE_ON_ZERO`, as `mysqldump` itself does. `TIMESTAMP` values and rows with id `0` come back unchanged. A dump taken with `--skip-tz-utc` is loaded in the connection's own time zone. Both settings are put back after the restore.
+- **Views, routines and events** in the backup are replayed by a full restore, after all tables. A selective restore (`--tables=`) never touches them.
+- **Triggers** are restored with their table. With `atomic_restore`, a table's live triggers are dropped before it is renamed aside, and recreated if the restore rolls back. Each definition is written to the log first, at `info` level.
+- **Not rolled back:** views, routines and events that a failed restore had already replaced. They run last, so this only happens when one of them is what failed. Tables are rolled back as usual.
+
 #### SQLite restore
 
 - **All or nothing, in place.** A full or selective restore drops and recreates the dumped tables inside one transaction. SQLite DDL is transactional, so any failure rolls everything back and leaves the database file as it was. Tables that are not in the dump (including this package's own tables when they share the file) are left alone.

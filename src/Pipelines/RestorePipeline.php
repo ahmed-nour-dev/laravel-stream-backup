@@ -17,6 +17,8 @@ use Ahmednour\StreamBackup\Exceptions\PipelineException;
 use Ahmednour\StreamBackup\Exceptions\RestoreFailedException;
 use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Restore\RestoreDriverFactory;
+use Ahmednour\StreamBackup\Restore\SqlDumpParser;
+use Ahmednour\StreamBackup\Restore\TableRestorer;
 use Ahmednour\StreamBackup\Support\EncryptionKeyResolver;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Support\Facades\Log;
@@ -146,7 +148,11 @@ final class RestorePipeline
                 $onProgress(RestoreStatus::Importing);
             }
             Log::debug("[RestorePipeline] Handing over to the restorer...");
-            $result = $restoreDriver->restorer()->restore(
+            $restorer = $restoreDriver->restorer();
+            if ($restorer instanceof TableRestorer && $parser instanceof SqlDumpParser) {
+                $restorer = $restorer->withDumpTimeZone($parser->dumpTimeZone());
+            }
+            $result = $restorer->restore(
                 $tableBlocks,
                 $context->connectionName,
                 $startTime,
