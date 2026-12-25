@@ -155,4 +155,13 @@ class DumperFactoryTest extends TestCase
         $dumper = $factory->make('mysql');
         $this->assertSame('custom-mysql', $dumper->name());
     }
+
+    public function test_a_mariadb_connection_uses_the_mysql_dumper(): void
+    {
+        $this->app['config']->set('stream-backup.dump.driver', 'auto');
+        $this->app['config']->set('database.default', 'maria');
+        $this->app['config']->set('database.connections.maria', ['driver' => 'mariadb']);
+
+        self::assertInstanceOf(MySQLDumper::class, $this->app->make(DumperFactory::class)->make());
+    }
 }

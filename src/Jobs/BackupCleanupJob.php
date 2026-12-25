@@ -19,7 +19,8 @@ use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Deletes completed backups that exceed the per-tier keep limit.
+ * Deletes completed backups that exceed the per-tier keep limit, which
+ * applies to each database separately.
  *
  * A backup whose remote object can't be deleted keeps its row, so the next
  * run retries it. Every such failure is logged; once all tiers have been
@@ -38,6 +39,9 @@ class BackupCleanupJob implements ShouldQueue
      * the next scheduled run anyway.
      */
     public int $tries = 1;
+
+    /** Together these identify one database across backups. */
+    private const DATABASE_COLUMNS = ['tenant_id', 'connection_name', 'database_name'];
 
     /** @var list<array{backup_id: int|string, disk: ?string, path: string, retention_tier: string, tenant_id: ?string, error: string}> */
     private array $failures = [];
@@ -58,15 +62,17 @@ class BackupCleanupJob implements ShouldQueue
                 continue;
             }
 
-            $tenantIds = Backup::query()
+            // `tenant_id` is optional, so on its own it would make unrelated
+            // databases share one limit and push out each other's backups.
+            $databases = Backup::query()
                 ->where('status', BackupStatus::Completed->value)
                 ->where('retention_tier', $tier->value)
-                ->select('tenant_id')
+                ->select(self::DATABASE_COLUMNS)
                 ->distinct()
-                ->pluck('tenant_id');
+                ->get();
 
-            foreach ($tenantIds as $tenantId) {
-                $this->pruneTierForTenant($deleter, $tier, $tenantId, $limit);
+            foreach ($databases as $database) {
+                $this->pruneTierForDatabase($deleter, $tier, $database, $limit);
             }
         }
 
@@ -75,15 +81,16 @@ class BackupCleanupJob implements ShouldQueue
         }
     }
 
-    private function pruneTierForTenant(RemoteObjectDeleter $deleter, RetentionTier $tier, ?string $tenantId, int $keep): void
+    private function pruneTierForDatabase(RemoteObjectDeleter $deleter, RetentionTier $tier, Backup $database, int $keep): void
     {
         $query = Backup::query()
             ->where('status', BackupStatus::Completed->value)
             ->where('retention_tier', $tier->value);
 
-        $query = $tenantId === null
-            ? $query->whereNull('tenant_id')
-            : $query->where('tenant_id', $tenantId);
+        foreach (self::DATABASE_COLUMNS as $column) {
+            $value = $database->getAttribute($column);
+            $value === null ? $query->whereNull($column) : $query->where($column, $value);
+        }
 
         $stale = $query->orderByDesc('finished_at')
             ->skip($keep)
@@ -97,7 +104,7 @@ class BackupCleanupJob implements ShouldQueue
                 try {
                     $deleter->delete($backup);
                 } catch (\Throwable $e) {
-                    $this->recordFailure($backup, $tier, $tenantId, $e);
+                    $this->recordFailure($backup, $tier, $e);
                     continue;
                 }
             }
@@ -106,14 +113,14 @@ class BackupCleanupJob implements ShouldQueue
         }
     }
 
-    private function recordFailure(Backup $backup, RetentionTier $tier, ?string $tenantId, \Throwable $error): void
+    private function recordFailure(Backup $backup, RetentionTier $tier, \Throwable $error): void
     {
         $failure = [
             'backup_id'      => $backup->id,
             'disk'           => $backup->disk,
             'path'           => $backup->path,
             'retention_tier' => $tier->value,
-            'tenant_id'      => $tenantId,
+            'tenant_id'      => $backup->tenant_id,
             'error'          => $error->getMessage(),
         ];
 

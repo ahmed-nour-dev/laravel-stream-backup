@@ -19,6 +19,14 @@ This release fixes several ways a backup could be reported as good when it wasn'
 **Backups**
 
 - **A half-written local or SFTP backup is no longer marked `Completed`.** Uploads now go to `<path>.part` and are renamed once every byte is written, so a worker killed mid-upload leaves nothing at the backup's path for `BackupReconciler` to accept. ([#59](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/59))
+- **Retention no longer deletes the backups of databases that share an empty `tenant_id`.** `tenant_id` is optional, but the limits were applied per tenant, so without it all databases shared one limit. With 10 databases and `daily => 7`, each cleanup deleted the only recent backup of three of them. The limits now apply to each database (tenant, connection and database name).
+- **Two databases with the same name no longer overwrite each other's backup** when they are backed up in the same second. The second file gets the backup id in its name.
+- **A failing `BackupSuccessful` listener no longer marks a good backup as failed.** The backup was also run again. The exception is now reported instead.
+- **Expired backups are deleted from where they were written.** Files were left behind while their rows were removed for a local backup of a tenant with its own `disk`, an S3 disk with a `root` or `prefix`, and an S3 backup of a SQLite database with an absolute path.
+- **Backups of a tenant with its own S3 `disk` can be restored** when that disk uses another bucket. The restore, and the full checksum verification, looked in the default bucket.
+- **S3 multipart uploads left by a crashed attempt are aborted after a retry.** The retry replaced the recorded upload id, so the old upload stayed in the bucket and was billed.
+- **The time in backup file names is really UTC.** It ends in `Z` but was in the app's time zone.
+- **`mariadb` connections are detected** by `dump.driver => auto` and use `mysqldump`.
 - **SFTP retries no longer append to the previous attempt's partial file.** ([#68](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/68))
 - **SFTP backups are deleted from the SFTP server.** Retention cleanup and `backup:reconcile --clean` deleted through `default_disk`, so the SFTP file could stay forever while its row was removed. ([#68](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/68))
 - **A backup that failed its checksum is no longer reconciled to `Completed`.** ([#66](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/66))
@@ -51,6 +59,8 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - If another user on the server reads your local backups (a sync script, for example), set `destination.file_mode` and `destination.directory_mode`, such as `'0640'` and `'0750'`.
 - Set `retry_after` on the backup queue connection (`config/queue.php`, 90 seconds by default) above `timeouts.max_runtime` and every per-tenant `timeout`, for example `21900` for the default 6 hours. After a worker is killed, its backup is retried only once its lock expires (`max_runtime` + 5 minutes, or `queue.slot_ttl` if longer).
 - Local and SFTP backups marked `Completed` by an earlier version may be incomplete if a worker was killed during the upload. Check unencrypted ones with `gzip -t`.
+- Retention now keeps backups per database. If you rename a database or a connection, the old name's last backups stay until you delete them. Backups with no recorded connection (from early versions) count as a separate database.
+- If your app's time zone is not UTC, new backup files are named with a different hour, and sometimes a different day folder, than before. Existing backups keep their path.
 - SFTP users: earlier versions may have removed the rows of expired backups but left the files on the server. This version can't find those files, so check for old ones and delete them by hand.
 - A worker killed during a local or SFTP upload can leave a `.part` file. A retry reuses it. If no retry follows, delete it by hand.
 - MySQL restores no longer run in strict SQL mode, the same as loading a dump with the `mysql` client. An invalid value in a hand-edited dump is now a warning, not an error.

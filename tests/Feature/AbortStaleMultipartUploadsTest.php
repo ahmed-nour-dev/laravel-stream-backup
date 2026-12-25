@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ahmednour\StreamBackup\Tests\Feature;
 
+use Aws\Exception\AwsException;
+use Aws\Command;
 use Ahmednour\StreamBackup\Enums\BackupStatus;
 use Ahmednour\StreamBackup\Jobs\AbortStaleMultipartUploads;
 use Ahmednour\StreamBackup\Models\Backup;
@@ -82,5 +84,39 @@ final class AbortStaleMultipartUploadsTest extends TestCase
                 && $context['error'] === 'Access Denied')
             ->once();
         self::assertSame(BackupStatus::Uploading, $stale->refresh()->status);
+    }
+
+    public function test_it_aborts_the_upload_of_an_earlier_attempt_after_a_retry(): void
+    {
+        $this->fakeS3();
+        $backup  = $this->uploading('current', startedHoursAgo: 10, updatedHoursAgo: 0);
+        $crashed = $backup->attempts()->create([
+            'attempt_number' => 1,
+            'status'         => BackupStatus::Uploading->value,
+            'upload_id'      => 'crashed',
+            'updated_at'     => CarbonImmutable::now()->subHours(7),
+        ]);
+        $backup->attempts()->create([
+            'attempt_number' => 2,
+            'status'         => BackupStatus::Uploading->value,
+            'upload_id'      => 'current',
+        ]);
+
+        dispatch_sync(new AbortStaleMultipartUploads());
+        dispatch_sync(new AbortStaleMultipartUploads());
+
+        self::assertSame(['crashed'], $this->abortedUploadIds);
+        self::assertSame(BackupStatus::Aborted, $crashed->refresh()->status);
+        self::assertSame(BackupStatus::Uploading, $backup->refresh()->status);
+    }
+
+    public function test_an_upload_that_is_already_gone_counts_as_aborted(): void
+    {
+        $this->fakeS3(new AwsException('gone', new Command('AbortMultipartUpload'), ['code' => 'NoSuchUpload']));
+        $stale = $this->uploading('stale', startedHoursAgo: 10, updatedHoursAgo: 7);
+
+        dispatch_sync(new AbortStaleMultipartUploads());
+
+        self::assertSame(BackupStatus::Aborted, $stale->refresh()->status);
     }
 }

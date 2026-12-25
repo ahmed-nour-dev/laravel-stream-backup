@@ -538,9 +538,9 @@ Because that fallback re-reads the entire object, enabling this for large backup
 | `encryption.key_file` | — | Path to file containing raw binary key (32 bytes) |
 | `multipart.part_size` | 32 MB | Must be ≥ 5 MB; keeps part count < 10 000 even at 300 GB. Also bounds the backup pipeline's `php://temp` part buffer — see [Temporary Disk Usage](#temporary-disk-usage) |
 | `read_chunk` | 64 KB | Bytes pulled per `stream_select` iteration |
-| `retention.daily` | 7 | Daily backups kept |
-| `retention.weekly` | 4 | Weekly (non-last-Sunday) backups kept |
-| `retention.monthly` | 6 | Monthly (last Sunday of month) backups kept |
+| `retention.daily` | 7 | Daily backups kept, for each database |
+| `retention.weekly` | 4 | Weekly (non-last-Sunday) backups kept, for each database |
+| `retention.monthly` | 6 | Monthly (last Sunday of month) backups kept, for each database |
 | `queue.max_concurrent` | 2 | Atomic semaphore cap across all workers |
 | `queue.slot_ttl` | 21 600 s | Per-slot lease; a crashed worker's slot auto-expires (6 h) |
 | `timeouts.max_runtime` | 21 600 s (6 h) | Hard ceiling on total backup runtime (dump+compress+upload). `0` disables it. Overridable per tenant via `tenants[].timeout` |

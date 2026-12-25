@@ -74,4 +74,20 @@ final class BackupPathBuilderTest extends TestCase
 
         self::assertSame('tenant-abc/shop/2026/07/04/shop-20260704T123045Z.sql.gz', $path);
     }
+
+    public function test_a_local_time_is_converted_to_utc(): void
+    {
+        $context = new BackupContext(tenantId: null, databaseName: 'db', connectionName: 'mysql', disk: 's3');
+        $at      = CarbonImmutable::parse('2026-07-05 01:30:00', 'Africa/Cairo'); // UTC+3 in summer
+
+        self::assertSame('_global/db/2026/07/04/db-20260704T223000Z.sql.gz', (new BackupPathBuilder())->build($context, $at));
+    }
+
+    public function test_an_absolute_sqlite_path_does_not_create_empty_key_segments(): void
+    {
+        $context = new BackupContext(tenantId: null, databaseName: '/var/app/db.sqlite', connectionName: 'sqlite', disk: 's3');
+        $path    = (new BackupPathBuilder())->build($context, CarbonImmutable::parse('2026-01-01 00:00:00', 'UTC'));
+
+        self::assertSame('_global/var/app/db.sqlite/2026/01/01/var/app/db.sqlite-20260101T000000Z.sql.gz', $path);
+    }
 }

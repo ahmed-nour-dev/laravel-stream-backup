@@ -6,6 +6,8 @@ namespace Ahmednour\StreamBackup\Jobs;
 
 use Ahmednour\StreamBackup\Enums\BackupStatus;
 use Ahmednour\StreamBackup\Models\Backup;
+use Ahmednour\StreamBackup\Models\BackupAttempt;
+use Aws\Exception\AwsException;
 use Aws\S3\S3ClientInterface;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -56,17 +58,70 @@ class AbortStaleMultipartUploads implements ShouldQueue
                     $this->abort($s3, $backup);
                 }
             });
+
+        // A retry replaces the row's upload_id, and a failed attempt's own
+        // abort is best-effort. Either way only the attempt still knows the id.
+        BackupAttempt::query()
+            ->with('backup')
+            ->where('status', '!=', BackupStatus::Completed->value)
+            ->whereNotNull('upload_id')
+            ->where('updated_at', '<', $threshold)
+            ->chunkById(50, function ($attempts) use ($s3): void {
+                foreach ($attempts as $attempt) {
+                    $this->abortAttempt($s3, $attempt);
+                }
+            });
+    }
+
+    private function abortAttempt(S3ClientInterface $s3, BackupAttempt $attempt): void
+    {
+        $backup = $attempt->backup;
+
+        try {
+            if ($backup !== null && (string) $backup->path !== '') {
+                $this->abortUpload($s3, $backup, (string) $attempt->upload_id);
+            }
+
+            // Cleared so the next run doesn't try it again.
+            $attempt->forceFill(['upload_id' => null]);
+            if (! $attempt->status->isTerminal()) {
+                $attempt->forceFill([
+                    'status'        => BackupStatus::Aborted->value,
+                    'finished_at'   => now(),
+                    'error_message' => 'Aborted by stale multipart cleanup.',
+                ]);
+            }
+            $attempt->save();
+        } catch (\Throwable $e) {
+            Log::warning('stream-backup: failed to abort stale multipart upload', [
+                'backup_id'  => $attempt->backup_id,
+                'attempt_id' => $attempt->id,
+                'upload_id'  => $attempt->upload_id,
+                'error'      => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function abortUpload(S3ClientInterface $s3, Backup $backup, string $uploadId): void
+    {
+        try {
+            $s3->abortMultipartUpload([
+                'Bucket'   => config("filesystems.disks.{$backup->disk}.bucket", $backup->disk),
+                'Key'      => $backup->path,
+                'UploadId' => $uploadId,
+            ]);
+        } catch (AwsException $e) {
+            // Already aborted or completed, so nothing is left behind.
+            if ($e->getAwsErrorCode() !== 'NoSuchUpload') {
+                throw $e;
+            }
+        }
     }
 
     private function abort(S3ClientInterface $s3, Backup $backup): void
     {
         try {
-            $bucket = config("filesystems.disks.{$backup->disk}.bucket", $backup->disk);
-            $s3->abortMultipartUpload([
-                'Bucket'   => $bucket,
-                'Key'      => $backup->path,
-                'UploadId' => $backup->upload_id,
-            ]);
+            $this->abortUpload($s3, $backup, (string) $backup->upload_id);
 
             $backup->forceFill([
                 'status'        => BackupStatus::Aborted->value,

@@ -215,12 +215,24 @@ class RunBackupJob implements ShouldQueue
             // backup must resolve to the exact same remote key so a crash
             // between "object written" and "row finalized" leaves a
             // deterministically-findable object instead of an orphan at a
-            // path no later attempt will ever look at again.
-            $path      = $pathBuilder->build($this->context, CarbonImmutable::instance($backup->started_at), $extension);
+            // path no later attempt will ever look at again. A path that is
+            // already recorded is kept for the same reason.
+            $path = (string) $backup->path;
+            if (! str_ends_with($path, '.' . $extension)) {
+                $path = $pathBuilder->build($this->context, CarbonImmutable::instance($backup->started_at), $extension);
+            }
             $backup->forceFill([
                 'path'           => $path,
                 'retention_tier' => $classifier->classify($startedAt)->value,
             ])->save();
+
+            // Two connections can have a database of the same name and start in
+            // the same second. Checked after the save, so that of two workers
+            // doing this at once at least one sees the other's row.
+            if (Backup::query()->where('path', $path)->whereKeyNot($backup->id)->exists()) {
+                $path = substr($path, 0, -strlen('.' . $extension)) . "-{$backup->id}.{$extension}";
+                $backup->forceFill(['path' => $path])->save();
+            }
             $backup->markAs(BackupStatus::Dumping);
             $attempt->markAs(BackupStatus::Dumping);
 
@@ -286,7 +298,13 @@ class RunBackupJob implements ShouldQueue
             $backup->markAs(BackupStatus::Completed, $completedExtra);
             $attempt->markAs(BackupStatus::Completed, $completedExtra);
 
-            BackupSuccessful::dispatch($this->context, $backup);
+            // The backup is done. A listener that fails (a notification, say)
+            // must not mark it as failed and make the queue take it again.
+            try {
+                BackupSuccessful::dispatch($this->context, $backup);
+            } catch (\Throwable $e) {
+                report($e);
+            }
         } catch (\Throwable $e) {
             $status = match (true) {
                 $aborted                             => BackupStatus::Aborted,
