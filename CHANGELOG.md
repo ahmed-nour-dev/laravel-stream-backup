@@ -38,6 +38,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 **PostgreSQL restore**
 
 - **A restore no longer deletes or detaches partitions without warning.** It now refuses to start when only one side of a parent and partition pair is being restored. The same applies to `INHERITS` tables. ([#61](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/61))
+- **Indexes and primary keys on partitioned tables are valid after a restore.** The statements that attach each partition's index to its parent were dropped, so `ON CONFLICT` on the parent failed, and a foreign key that references the parent made the whole restore fail and roll back. Indexes with a space in their name were dropped too. Existing backups restore correctly without being taken again. ([#76](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/76))
 
 **Documentation**
 
@@ -55,6 +56,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - A full PostgreSQL restore now fails if the target has a partition that isn't in the backup. Before, it deleted that partition. The error explains how to proceed.
 - To use the new MySQL options with an already published config file, add the two keys to it. See "Stored procedures, functions and events" in the README for the privileges. Without the routines privilege, `mysqldump` skips routines and still succeeds, so check your first backup.
 - Custom encryption drivers: `verifyMagicBytes()` should now throw `BackupVerificationException` for a corrupt object. Other exceptions still fail the backup, but `--clean` won't delete the object.
+- Code that builds or calls these classes without the container needs the new arguments: `BackupReconciler::__construct()` and `BackupCleanupJob::handle()` take a `RemoteObjectDeleter`, and `RunBackupJob::handle()` takes a cache repository (`Illuminate\Contracts\Cache\Repository`).
 
 ## v1.9.0 (2026-11-02)
 
