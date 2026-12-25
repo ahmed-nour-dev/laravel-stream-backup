@@ -186,6 +186,27 @@ final class MySqlDumpRoundTripTest extends TestCase
         $this->assertOrderTriggersFire();
     }
 
+    public function test_rollback_recreates_a_trigger_created_by_a_latin1_client(): void
+    {
+        // The other session's character set must neither stop the trigger from
+        // being recreated nor garble the literal in it.
+        $this->app['config']->set('database.connections.mysql_latin1', array_merge(
+            (array) $this->app['config']->get('database.connections.mysql_test'),
+            ['charset' => 'latin1', 'collation' => 'latin1_swedish_ci'],
+        ));
+        DB::connection('mysql_latin1')->unprepared(
+            "CREATE TRIGGER `sbr_rt_zones_bi` BEFORE INSERT ON `sbr_rt_zones` FOR EACH ROW SET NEW.`name` = 'caf\xE9'"
+        );
+        $before = $this->triggerDefinitions();
+        self::assertContains('latin1_swedish_ci', array_column($before, 'coll'));
+
+        $this->failingRestore($this->dump() . "SELECT * FROM `sbr_rt_missing`;\n");
+
+        self::assertEquals($before, $this->triggerDefinitions());
+        $this->db()->unprepared("INSERT INTO `sbr_rt_zones` VALUES (1, 'x')");
+        self::assertSame('café', $this->db()->selectOne('SELECT `name` FROM `sbr_rt_zones` WHERE `id` = 1')->name);
+    }
+
     public function test_rollback_recreates_a_trigger_the_dump_defines_on_another_table(): void
     {
         $dump = $this->dump();
