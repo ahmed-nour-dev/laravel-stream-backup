@@ -413,6 +413,39 @@ final class TableRestorerShadowTest extends TestCase
         self::assertStringContainsString('crossing the restore boundary', $message);
     }
 
+    public function test_dump_time_zone_accepts_offsets_and_names(): void
+    {
+        $restorer = new TableRestorer($this->app->make(Config::class));
+
+        foreach (['+00:00', '-05:30', 'SYSTEM', 'Europe/Paris', 'Etc/GMT+5', null] as $timeZone) {
+            self::assertNotSame($restorer, $restorer->withDumpTimeZone($timeZone));
+        }
+    }
+
+    /**
+     * @dataProvider invalidTimeZones
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('invalidTimeZones')]
+    public function test_dump_time_zone_rejects_anything_that_could_break_out_of_the_statement(string $timeZone): void
+    {
+        $restorer = new TableRestorer($this->app->make(Config::class));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $restorer->withDumpTimeZone($timeZone);
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function invalidTimeZones(): array
+    {
+        return [
+            'empty'            => [''],
+            'quote'            => ["+00:00'; DROP TABLE users; --"],
+            'trailing newline' => ["+00:00\n"],
+        ];
+    }
+
     public function test_detach_handles_numeric_constraint_names(): void
     {
         // MariaDB auto-names unnamed FKs "1", "2"; PHP casts those array keys to int.

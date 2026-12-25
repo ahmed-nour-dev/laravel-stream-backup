@@ -202,9 +202,16 @@ final class TableRestorer implements DumpRestorer
      * A copy of this restorer that loads the dump in the given session time
      * zone (see SqlDumpParser::dumpTimeZone()). Null leaves the connection's
      * time zone alone, which is right for a --skip-tz-utc dump.
+     *
+     * @throws \InvalidArgumentException If the value can't be a time zone; it
+     *                                   ends up inside a SQL statement.
      */
     public function withDumpTimeZone(?string $timeZone): self
     {
+        if ($timeZone !== null && preg_match('/\A[A-Za-z0-9_+:\/\-]+\z/', $timeZone) !== 1) {
+            throw new \InvalidArgumentException("Invalid dump time zone: '{$timeZone}'.");
+        }
+
         $restorer = clone $this;
         $restorer->dumpTimeZone = $timeZone;
 
@@ -643,6 +650,11 @@ final class TableRestorer implements DumpRestorer
     /**
      * Recreate the triggers dropped by detachTriggers(), under the sql_mode
      * and collation they were created with. Best-effort per trigger.
+     *
+     * character_set_client is deliberately left alone: SHOW CREATE TRIGGER
+     * returned the text in this connection's character set, so declaring the
+     * trigger's original one (e.g. latin1) would garble non-ASCII literals.
+     * MySQL moves character_set_connection along with collation_connection.
      */
     private function reattachTriggers(ConnectionInterface $db): void
     {
