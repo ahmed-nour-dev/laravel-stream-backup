@@ -24,6 +24,8 @@ use LogicException;
  *   OWNED BY, column defaults, COPY data, sequence setval   (stream order)
  *   -- @@sbr:post-data@@
  *   primary/unique/check constraints, indexes, triggers, comments
+ *   -- @@sbr:index-attach@@
+ *   partition indexes attached to the parent's index
  *   -- @@sbr:foreign-keys@@
  *   foreign keys
  *
@@ -42,6 +44,8 @@ use LogicException;
 final class PgSqlDumpParser implements DumpParser
 {
     public const POST_DATA_MARKER = '-- @@sbr:post-data@@';
+
+    public const INDEX_ATTACH_MARKER = '-- @@sbr:index-attach@@';
 
     public const FOREIGN_KEYS_MARKER = '-- @@sbr:foreign-keys@@';
 
@@ -97,6 +101,12 @@ final class PgSqlDumpParser implements DumpParser
 
     /** @var array<string, resource> table => constraints, indexes, ... */
     private array $post = [];
+
+    /** @var array<string, resource> partitioned table => ALTER INDEX ... ATTACH PARTITION */
+    private array $attach = [];
+
+    /** @var array<string, string> qualified index name => table key */
+    private array $indexTables = [];
 
     /** @var array<string, resource> table => foreign keys */
     private array $fk = [];
@@ -200,14 +210,22 @@ final class PgSqlDumpParser implements DumpParser
                 stream_copy_to_stream($this->rest[$table], $stream);
                 fclose($this->rest[$table]);
             }
-            // Both markers are always written once any later section exists,
-            // so a stage never has to guess which section it is in.
-            if (isset($this->post[$table]) || isset($this->fk[$table])) {
+            // PgSqlRestorer counts markers to know which stage it is in, so
+            // every marker before the last section used is always written.
+            if (isset($this->post[$table]) || isset($this->attach[$table]) || isset($this->fk[$table])) {
                 fwrite($stream, "\n" . self::POST_DATA_MARKER . "\n");
                 if (isset($this->post[$table])) {
                     rewind($this->post[$table]);
                     stream_copy_to_stream($this->post[$table], $stream);
                     fclose($this->post[$table]);
+                }
+                if (isset($this->attach[$table]) || isset($this->fk[$table])) {
+                    fwrite($stream, "\n" . self::INDEX_ATTACH_MARKER . "\n");
+                }
+                if (isset($this->attach[$table])) {
+                    rewind($this->attach[$table]);
+                    stream_copy_to_stream($this->attach[$table], $stream);
+                    fclose($this->attach[$table]);
                 }
                 if (isset($this->fk[$table])) {
                     fwrite($stream, "\n" . self::FOREIGN_KEYS_MARKER . "\n");
@@ -221,7 +239,7 @@ final class PgSqlDumpParser implements DumpParser
             $out[$table] = $stream;
         }
 
-        $this->rest = $this->post = $this->fk = $this->pre = [];
+        $this->rest = $this->post = $this->attach = $this->fk = $this->pre = [];
 
         return $out;
     }
@@ -426,6 +444,7 @@ final class PgSqlDumpParser implements DumpParser
     private function emit(string $type, string $table, string $line): void
     {
         $this->collectForeignKey($table, $line);
+        $this->collectIndex($table, $line);
 
         if (! $this->isRetained($table)) {
             return;
@@ -436,6 +455,9 @@ final class PgSqlDumpParser implements DumpParser
         } elseif ($type === 'FK CONSTRAINT') {
             $this->fk[$table] ??= fopen('php://temp/maxmemory:' . self::TEMP_MAX_MEMORY, 'r+b');
             fwrite($this->fk[$table], $line);
+        } elseif ($type === 'INDEX ATTACH') {
+            $this->attach[$table] ??= fopen('php://temp/maxmemory:' . self::TEMP_MAX_MEMORY, 'r+b');
+            fwrite($this->attach[$table], $line);
         } else {
             $this->writePost($line, $table);
         }
@@ -449,8 +471,21 @@ final class PgSqlDumpParser implements DumpParser
     {
         $id = PgSqlIdentifier::PART;
 
+        // Names only indexes: it belongs to the table of the parent index.
+        if ($type === 'INDEX ATTACH') {
+            $table = preg_match("/^ALTER INDEX ({$id})\\.({$id}) ATTACH PARTITION /", $line, $m) === 1
+                ? $this->indexTables[PgSqlIdentifier::unquote($m[1]) . '.' . PgSqlIdentifier::unquote($m[2])] ?? null
+                : null;
+
+            if ($table === null) {
+                Log::warning('[Restore] Could not tell which table this statement belongs to; it was not restored: ' . $line);
+            }
+
+            return $table;
+        }
+
         if (preg_match("/^ALTER TABLE (?:ONLY )?({$id})\\.({$id})/", $line, $m) === 1
-            || preg_match("/^CREATE (?:UNIQUE )?INDEX \\S+ ON (?:ONLY )?({$id})\\.({$id})/", $line, $m) === 1
+            || preg_match("/^CREATE (?:UNIQUE )?INDEX {$id} ON (?:ONLY )?({$id})\\.({$id})/", $line, $m) === 1
             || preg_match("/^CREATE (?:OR REPLACE )?(?:CONSTRAINT )?TRIGGER .* ON ({$id})\\.({$id})/", $line, $m) === 1
             || preg_match("/^COMMENT ON (?:TABLE|COLUMN) ({$id})\\.({$id})/", $line, $m) === 1
             || preg_match("/^COMMENT ON (?:CONSTRAINT|TRIGGER|POLICY) \\S+ ON ({$id})\\.({$id})/", $line, $m) === 1
@@ -490,6 +525,23 @@ final class PgSqlDumpParser implements DumpParser
         }
     }
 
+    /**
+     * Remember which table each index is on, so that a later
+     * `ALTER INDEX ... ATTACH PARTITION` can be routed.
+     */
+    private function collectIndex(string $table, string $line): void
+    {
+        $id = PgSqlIdentifier::PART;
+
+        if (preg_match("/^CREATE (?:UNIQUE )?INDEX ({$id}) ON /", $line, $m) === 1
+            || preg_match("/^\\s+ADD CONSTRAINT ({$id}) (?:PRIMARY KEY|UNIQUE|EXCLUDE)\\b/", $line, $m) === 1
+        ) {
+            // An index is always in the same schema as its table.
+            [$schema] = PgSqlIdentifier::splitKey($table);
+            $this->indexTables[$schema . '.' . PgSqlIdentifier::unquote($m[1])] = $table;
+        }
+    }
+
     private function flushHeld(): void
     {
         // A block whose table could not be determined is not restorable.
@@ -525,13 +577,13 @@ final class PgSqlDumpParser implements DumpParser
 
     private function closeAll(): void
     {
-        foreach ([$this->rest, $this->post, $this->fk] as $streams) {
+        foreach ([$this->rest, $this->post, $this->attach, $this->fk] as $streams) {
             foreach ($streams as $stream) {
                 if (is_resource($stream)) {
                     fclose($stream);
                 }
             }
         }
-        $this->rest = $this->post = $this->fk = [];
+        $this->rest = $this->post = $this->attach = $this->fk = [];
     }
 }
