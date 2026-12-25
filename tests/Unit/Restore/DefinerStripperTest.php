@@ -110,4 +110,26 @@ final class DefinerStripperTest extends TestCase
         $this->assertStringEndsWith(';', $result);
         $this->assertStringContainsString('VIEW v AS SELECT 1', $result);
     }
+
+    public function test_does_not_touch_row_data_that_looks_like_ddl(): void
+    {
+        $sql = "INSERT INTO `log` VALUES (1,'CREATE DEFINER=root@localhost VIEW v AS SELECT 1')";
+
+        self::assertSame($sql, $this->stripper->stripDefiner($sql));
+    }
+
+    public function test_does_not_touch_a_literal_in_a_routine_body(): void
+    {
+        $sql = "CREATE PROCEDURE `p`() SELECT 'DEFINER=root@localhost'";
+
+        self::assertSame($sql, $this->stripper->stripDefiner($sql));
+    }
+
+    public function test_strips_a_definer_with_a_space_and_keeps_the_comment_end(): void
+    {
+        self::assertSame(
+            '/*!50003 CREATE*/ /*!50017 */ /*!50003 TRIGGER `t` BEFORE INSERT ON `a` FOR EACH ROW SET NEW.x=1 */',
+            $this->stripper->stripDefiner('/*!50003 CREATE*/ /*!50017 DEFINER=`my app`@`%`*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `a` FOR EACH ROW SET NEW.x=1 */'),
+        );
+    }
 }

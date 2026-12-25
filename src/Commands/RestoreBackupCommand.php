@@ -30,8 +30,18 @@ class RestoreBackupCommand extends Command
         $tablesOption = $this->option('tables');
         $tables = [];
 
-        if (is_string($tablesOption) && $tablesOption !== '') {
-            $tables = array_filter(array_map('trim', explode(',', $tablesOption)));
+        if ($tablesOption !== null) {
+            $tables = array_values(array_filter(
+                array_map('trim', explode(',', (string) $tablesOption)),
+                static fn (string $table): bool => $table !== '',
+            ));
+
+            // An empty list means "every table", which is never what an empty
+            // --tables (such as an unset shell variable) was meant to do.
+            if ($tables === []) {
+                $this->error('--tables is empty. List at least one table, or omit the option for a full restore.');
+                return self::FAILURE;
+            }
         }
 
         /** @var string|null $connectionOption */

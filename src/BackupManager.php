@@ -6,6 +6,7 @@ namespace Ahmednour\StreamBackup;
 
 use Ahmednour\StreamBackup\Contracts\TenantResolver;
 use Ahmednour\StreamBackup\DTOs\BackupContext;
+use Ahmednour\StreamBackup\Exceptions\RestoreFailedException;
 use Ahmednour\StreamBackup\Jobs\RunBackupJob;
 use Illuminate\Contracts\Config\Repository as Config;
 
@@ -79,10 +80,20 @@ class BackupManager
             if ($backup->tenant_id !== null) {
                 $tenants = (array) $this->config->get('stream-backup.tenants', []);
                 foreach ($tenants as $t) {
-                    if (($t['tenant_id'] ?? null) === $backup->tenant_id) {
+                    // The column is a string; config ids are often integers.
+                    if (isset($t['tenant_id']) && (string) $t['tenant_id'] === (string) $backup->tenant_id) {
                         $connectionName = $t['connection'] ?? null;
                         break;
                     }
+                }
+
+                // Never fall back to the default connection here: it would
+                // overwrite the application's own database with a tenant's.
+                if ($connectionName === null) {
+                    throw new RestoreFailedException(
+                        "Backup {$backupId} belongs to tenant '{$backup->tenant_id}' but doesn't record a connection, "
+                        . 'and no entry in stream-backup.tenants matches. Pass the target connection explicitly (--connection).'
+                    );
                 }
             }
             $connectionName ??= $this->config->get('database.default', 'mysql');

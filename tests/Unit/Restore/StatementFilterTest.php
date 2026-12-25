@@ -121,6 +121,13 @@ final class StatementFilterTest extends TestCase
         );
     }
 
+    public function test_keeps_a_trigger_whose_body_uses_an_old_prefixed_variable(): void
+    {
+        self::assertFalse($this->filter->shouldSkip(
+            "/*!50003 CREATE*/ /*!50003 TRIGGER `t` BEFORE UPDATE ON `orders` FOR EACH ROW BEGIN\nSET @old_status = OLD.status;\nEND */"
+        ));
+    }
+
     public function test_keeps_update_with_old_literal_in_set_clause(): void
     {
         // Starts with UPDATE (not SET / /*!), so the @OLD_ guard does not
