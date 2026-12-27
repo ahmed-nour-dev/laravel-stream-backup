@@ -22,6 +22,7 @@ use Ahmednour\StreamBackup\Events\BackupStarting;
 use Ahmednour\StreamBackup\Events\BackupSuccessful;
 use Ahmednour\StreamBackup\Support\PreflightChecker;
 use Ahmednour\StreamBackup\Support\RetentionClassifier;
+use Ahmednour\StreamBackup\Support\SigtermTrap;
 use Ahmednour\StreamBackup\Support\TimeoutGuard;
 use Carbon\CarbonImmutable;
 use Illuminate\Bus\Queueable;
@@ -70,13 +71,48 @@ class RunBackupJob implements ShouldQueue
         // SIGTERM handling: Supervisor sends SIGTERM on graceful stop. We
         // mark the backup as Aborted and let `finally` release the slot.
         $aborted = false;
-        if (function_exists('pcntl_async_signals')) {
-            pcntl_async_signals(true);
-            pcntl_signal(SIGTERM, static function () use (&$aborted): void {
-                $aborted = true;
-            });
-        }
+        $sigterm = new SigtermTrap(static function () use (&$aborted): void {
+            $aborted = true;
+        });
 
+        try {
+            $this->runBackup(
+                $pipeline,
+                $pathBuilder,
+                $semaphore,
+                $compression,
+                $dumperFactory,
+                $encryptionFactory,
+                $classifier,
+                $verifier,
+                $preflightChecker,
+                $config,
+                $cache,
+                $aborted,
+            );
+        } finally {
+            // Also makes the queue worker quit if SIGTERM arrived meanwhile.
+            $sigterm->restore();
+        }
+    }
+
+    /**
+     * @param bool $aborted Becomes true when SIGTERM arrives.
+     */
+    private function runBackup(
+        StreamPipeline $pipeline,
+        BackupPathBuilder $pathBuilder,
+        BackupSemaphore $semaphore,
+        CompressionDriver $compression,
+        DumperFactory $dumperFactory,
+        EncryptionFactory $encryptionFactory,
+        RetentionClassifier $classifier,
+        BackupVerifier $verifier,
+        PreflightChecker $preflightChecker,
+        Config $config,
+        CacheRepository $cache,
+        bool &$aborted,
+    ): void {
         // Independent of Laravel's queue $timeout (0/unlimited above):
         // a per-tenant BackupContext::$timeoutSeconds override wins over
         // the global stream-backup.timeouts.max_runtime default.

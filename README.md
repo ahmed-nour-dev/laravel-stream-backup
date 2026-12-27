@@ -257,6 +257,8 @@ A failed restore is rolled back, but how depends on the engine. MySQL commits au
 | PostgreSQL | Single transaction | `restore.atomic_restore` and `restore.skip_on_error` don't apply. |
 | SQLite | Single transaction | Holds SQLite's write lock for the whole restore. |
 
+**Stopping the worker during a restore.** On `SIGTERM` (a deploy, `supervisorctl stop`), a MySQL restore finishes the statement it is running, rolls back, is recorded as `Aborted`, and the worker then quits. This can take longer than Supervisor's default of 10 seconds, after which it sends `SIGKILL`. Raise `stopwaitsecs` for the workers that run restores. After a `SIGKILL` or a crash there is no rollback: the `_sbr_*` tables stay, and the next restore refuses to start until you have renamed them back or dropped them.
+
 For every engine, the whole backup is downloaded, decrypted, decompressed and parsed **before any SQL runs**. A backup that is truncated, tampered with or fails decryption is rejected before the target database is touched.
 
 #### MySQL restore
@@ -641,7 +643,7 @@ Both use `php://temp` streams, which PHP moves from memory to a real temp file o
 - **Encryption key isolation** — raw key material is resolved just-in-time by `EncryptionKeyResolver`, passed to the driver, and wiped from memory on `close()`.
 - **Redis-backed semaphore** via `Cache::lock()` prevents dozens of simultaneous dumps.
 - **State-machine enum** (`BackupStatus`) with explicit `canTransitionTo()` guards every model transition.
-- **SIGTERM handling** with `pcntl_async_signals(true)` inside `RunBackupJob` — in-flight multipart uploads are aborted on graceful shutdown.
+- **SIGTERM handling** with `pcntl_async_signals(true)` inside `RunBackupJob` and `RunRestoreJob` — in-flight multipart uploads are aborted and a MySQL restore is rolled back on graceful shutdown, and the queue worker then quits.
 - **Queue `$timeout = 0`** because backup runtime is determined by the DB, not by the worker.
 - **`TimeoutGuard`** enforces `timeouts.max_runtime` and `timeouts.idle_timeout` as safeguards that replace the disabled queue timeout — see [Timeouts](#timeouts) below.
 - **`DelimiterAwareStatementReader`** splits each table's SQL block on the active `DELIMITER` — not just a trailing `;` — so procedures, functions, triggers and events with internal semicolons restore as one statement instead of being chopped apart; it also tracks quoted strings/identifiers and comments so a delimiter occurrence inside either is ignored.

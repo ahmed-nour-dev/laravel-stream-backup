@@ -6,7 +6,9 @@ namespace Ahmednour\StreamBackup\Restore;
 
 use Ahmednour\StreamBackup\Contracts\DumpRestorer;
 use Ahmednour\StreamBackup\DTOs\RestoreResult;
+use Ahmednour\StreamBackup\Exceptions\PipelineCancelledException;
 use Ahmednour\StreamBackup\Exceptions\RestoreFailedException;
+use Ahmednour\StreamBackup\Support\RestoreCancellation;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Support\Facades\DB;
@@ -149,7 +151,9 @@ use Illuminate\Support\Facades\Log;
  *      block via executeBuffer(). Then run the views/routines/events block.
  *   5. On clean success: drop the renamed-aside originals.
  *      On incomplete success (skipped > 0): retain shadows + warn.
- *   6. On any Throwable: rollbackShadows(), then re-throw.
+ *   6. On any Throwable: rollbackShadows(), then re-throw. A cancelled restore
+ *      (withCancellation(), e.g. SIGTERM) takes this path too: it stops before
+ *      the next statement and throws PipelineCancelledException.
  *   7. finally: restore the session state, re-enable FK checks + close buffers.
  */
 final class TableRestorer implements DumpRestorer
@@ -203,6 +207,8 @@ final class TableRestorer implements DumpRestorer
     /** Session time zone to load the dump in; null leaves the connection's own. */
     private ?string $dumpTimeZone = null;
 
+    private ?RestoreCancellation $cancellation = null;
+
     public function __construct(Config $config)
     {
         $this->definerStripper = new DefinerStripper();
@@ -234,6 +240,30 @@ final class TableRestorer implements DumpRestorer
     }
 
     /**
+     * A copy of this restorer that stops and rolls back once the cancellation
+     * is requested. The statement that is running then is finished first.
+     */
+    public function withCancellation(RestoreCancellation $cancellation): self
+    {
+        $restorer = clone $this;
+        $restorer->cancellation = $cancellation;
+
+        return $restorer;
+    }
+
+    /**
+     * @throws PipelineCancelledException
+     */
+    private function assertNotCancelled(): void
+    {
+        if ($this->cancellation?->isRequested()) {
+            throw new PipelineCancelledException($this->shadowTables
+                ? 'Restore cancelled, rolling back.'
+                : 'Restore cancelled. Nothing was rolled back, because restore.atomic_restore is off.');
+        }
+    }
+
+    /**
      * Restore the given table blocks into the target database.
      *
      * @param array<string, resource>              $tableBlocks Map of table_name => php://temp stream,
@@ -259,6 +289,7 @@ final class TableRestorer implements DumpRestorer
      *                                restore's tables have a foreign-key
      *                                relationship crossing the restore
      *                                boundary.
+     * @throws PipelineCancelledException If it was cancelled, see withCancellation().
      */
     public function restore(array $tableBlocks, string $connection, float $startTime, array $dumpFkEdges = [], bool $selective = false): RestoreResult
     {
@@ -316,6 +347,8 @@ final class TableRestorer implements DumpRestorer
             $tableBlocks = $this->orderTablesByDependency($db, $tableBlocks, $dumpFkEdges);
 
             foreach ($tableBlocks as $tableName => $buffer) {
+                $this->assertNotCancelled();
+
                 $currentTable = $tableName;
                 Log::info("[Restore] Restoring table `{$tableName}`...");
 
@@ -386,7 +419,7 @@ final class TableRestorer implements DumpRestorer
             // partially-created new table.
             $this->rollbackShadows($db, $processed);
 
-            if ($e instanceof RestoreFailedException) {
+            if ($e instanceof RestoreFailedException || $e instanceof PipelineCancelledException) {
                 throw $e;
             }
 
@@ -484,6 +517,8 @@ final class TableRestorer implements DumpRestorer
      */
     private function executeStatement(ConnectionInterface $db, string $statement, string $tableName): int
     {
+        $this->assertNotCancelled();
+
         if ($this->statementFilter->shouldSkip($statement)) {
             return 0;
         }
