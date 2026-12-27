@@ -10,10 +10,12 @@ use Ahmednour\StreamBackup\Enums\RestoreStatus;
 use Ahmednour\StreamBackup\Events\RestoreFailed;
 use Ahmednour\StreamBackup\Events\RestoreStarting;
 use Ahmednour\StreamBackup\Events\RestoreSuccessful;
-use Ahmednour\StreamBackup\Exceptions\RestoreFailedException;
+use Ahmednour\StreamBackup\Exceptions\PipelineCancelledException;
 use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Models\Restore;
 use Ahmednour\StreamBackup\Pipelines\RestorePipeline;
+use Ahmednour\StreamBackup\Support\RestoreCancellation;
+use Ahmednour\StreamBackup\Support\SigtermTrap;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -54,7 +56,7 @@ class RunRestoreJob implements ShouldQueue
 
     private ?Restore $restoreRecord = null;
     private ?Lock $lock = null;
-    private bool $receivedSigterm = false;
+    private ?RestoreCancellation $cancellation = null;
 
     public function __construct(public RestoreContext $context)
     {
@@ -63,8 +65,20 @@ class RunRestoreJob implements ShouldQueue
     public function handle(RestorePipeline $pipeline): void
     {
         Log::debug("[Restore] Job started for backup ID {$this->context->backupId}. Context: ", ['context' => (array) $this->context]);
-        $this->setupSignalHandlers();
 
+        $this->cancellation = new RestoreCancellation();
+        $sigterm = new SigtermTrap(fn () => $this->onSigterm());
+
+        try {
+            $this->runOnce($pipeline);
+        } finally {
+            // Also makes the queue worker quit if SIGTERM arrived meanwhile.
+            $sigterm->restore();
+        }
+    }
+
+    private function runOnce(RestorePipeline $pipeline): void
+    {
         if ($this->startedByAnEarlierDelivery()) {
             // Returning acks this copy of the job.
             Log::warning('[Restore] Skipped: this restore was already started once. Dispatch a new restore to run it again.', [
@@ -89,11 +103,6 @@ class RunRestoreJob implements ShouldQueue
         try {
             if (($startedKey = $this->startedKey()) !== null) {
                 Cache::put($startedKey, true, self::STARTED_TTL);
-            }
-
-            if ($this->receivedSigterm) {
-                Log::debug("[Restore] Job aborted due to SIGTERM before processing.");
-                return;
             }
 
             Log::debug("[Restore] Fetching backup ID {$this->context->backupId}.");
@@ -127,7 +136,11 @@ class RunRestoreJob implements ShouldQueue
             Log::debug("[Restore] Running RestorePipeline...");
             $result = $pipeline->run($this->context, $backup, function (RestoreStatus $status) {
                 $this->restoreRecord->markAs($status);
-            });
+            }, $this->cancellation);
+
+            // The database has been restored. A SIGTERM must no longer record
+            // the restore as aborted.
+            $this->cancellation?->defer();
             Log::debug("[Restore] RestorePipeline completed.", ['result' => (array) $result]);
 
             // The restore target connection may have accumulated session
@@ -217,13 +230,8 @@ class RunRestoreJob implements ShouldQueue
         Log::error("[Restore] Failed: {$e->getMessage()}", ['exception' => $e]);
 
         if ($this->restoreRecord !== null && ! $this->restoreRecord->status->isTerminal()) {
-            $status = $this->receivedSigterm ? RestoreStatus::Aborted : RestoreStatus::Failed;
-
-            // Only mark as aborted if it's not already a RestoreFailedException
-            // (which means SQL failed, so the restore was rolled back and it's a true failure).
-            if ($e instanceof RestoreFailedException) {
-                $status = RestoreStatus::Failed;
-            }
+            // A SQL error that happens to come after SIGTERM is still a failure.
+            $status = $e instanceof PipelineCancelledException ? RestoreStatus::Aborted : RestoreStatus::Failed;
 
             // The restore target connection may be in a locked or broken
             // state (e.g. mysqldump's LOCK TABLES, implicit DDL commits, or
@@ -251,44 +259,47 @@ class RunRestoreJob implements ShouldQueue
         event(new RestoreFailed($this->context, $e));
     }
 
-    private function setupSignalHandlers(): void
+    /**
+     * Stops the process, unless the restore has to end by itself first: then
+     * it only asks it to stop (see RestoreCancellation).
+     */
+    private function onSigterm(): void
     {
-        if (! extension_loaded('pcntl')) {
+        $this->cancellation?->request();
+
+        if ($this->cancellation?->isDeferred()) {
+            Log::warning('[Restore] Received SIGTERM. Finishing the current step before the worker stops.');
+
             return;
         }
 
-        pcntl_async_signals(true);
+        Log::warning('[Restore] Received SIGTERM. Aborting restore gracefully.');
 
-        pcntl_signal(SIGTERM, function (): void {
-            Log::warning('[Restore] Received SIGTERM. Aborting restore gracefully.');
-            $this->receivedSigterm = true;
-
-            if ($this->restoreRecord !== null && ! $this->restoreRecord->status->isTerminal()) {
-                try {
-                    DB::disconnect($this->context->connectionName);
-                } catch (\Throwable) {
-                    // Best effort.
-                }
-
-                try {
-                    $this->restoreRecord->markAs(RestoreStatus::Aborted, [
-                        'finished_at'   => now(),
-                        'error_message' => 'Aborted via SIGTERM',
-                    ]);
-                } catch (\Throwable $e) {
-                    Log::error('[Restore] Failed to mark as aborted: ' . $e->getMessage());
-                }
-            }
-
-            // exit() skips the `finally` in handle(), and the lock would then
-            // block every restore until it expires.
+        if ($this->restoreRecord !== null && ! $this->restoreRecord->status->isTerminal()) {
             try {
-                $this->lock?->release();
-            } catch (\Throwable $e) {
-                Log::error('[Restore] Failed to release the restore lock: ' . $e->getMessage());
+                DB::disconnect($this->context->connectionName);
+            } catch (\Throwable) {
+                // Best effort.
             }
 
-            exit(128 + SIGTERM);
-        });
+            try {
+                $this->restoreRecord->markAs(RestoreStatus::Aborted, [
+                    'finished_at'   => now(),
+                    'error_message' => 'Aborted via SIGTERM',
+                ]);
+            } catch (\Throwable $e) {
+                Log::error('[Restore] Failed to mark as aborted: ' . $e->getMessage());
+            }
+        }
+
+        // exit() skips the `finally` in runOnce(), and the lock would then
+        // block every restore until it expires.
+        try {
+            $this->lock?->release();
+        } catch (\Throwable $e) {
+            Log::error('[Restore] Failed to release the restore lock: ' . $e->getMessage());
+        }
+
+        exit(128 + SIGTERM);
     }
 }

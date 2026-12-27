@@ -119,4 +119,41 @@ final class RunBackupJobQueueTest extends TestCase
         self::assertTrue(Cache::lock($this->lockKey($context), 1)->get());
         self::assertSame(0, $this->app->make(BackupSemaphore::class)->active());
     }
+
+    /**
+     * Otherwise the queue worker ignores SIGTERM from its first backup on.
+     */
+    public function test_every_way_out_puts_the_workers_sigterm_handler_back(): void
+    {
+        if (! function_exists('pcntl_signal')) {
+            self::markTestSkipped('Requires the pcntl extension.');
+        }
+
+        $original = pcntl_signal_get_handler(SIGTERM);
+        $worker   = static function (): void {
+        };
+        pcntl_signal(SIGTERM, $worker);
+
+        try {
+            try {
+                $this->runJob(new RunBackupJob($this->context('no-such-driver')));
+            } catch (\Throwable) {
+                // expected
+            }
+            self::assertSame($worker, pcntl_signal_get_handler(SIGTERM), 'after a failure');
+
+            $context = $this->context();
+            Cache::lock($this->lockKey($context), 1000)->get();
+            $job = new RunBackupJob($context);
+            $job->setJob($this->createMock(Job::class));
+            $this->runJob($job);
+            self::assertSame($worker, pcntl_signal_get_handler(SIGTERM), 'while another worker runs it');
+
+            $this->fillSlots();
+            $this->runJob(new RunBackupJob($this->context()));
+            self::assertSame($worker, pcntl_signal_get_handler(SIGTERM), 'when all slots are busy');
+        } finally {
+            pcntl_signal(SIGTERM, $original);
+        }
+    }
 }

@@ -9,9 +9,9 @@ use Ahmednour\StreamBackup\Contracts\CompressionDriver;
 use Ahmednour\StreamBackup\Contracts\DownloadDriver;
 use Ahmednour\StreamBackup\Contracts\DumpParser;
 use Ahmednour\StreamBackup\Contracts\RestoreDriver;
+use Ahmednour\StreamBackup\Downloaders\S3DownloadDriver;
 use Ahmednour\StreamBackup\DTOs\RestoreContext;
 use Ahmednour\StreamBackup\DTOs\RestoreResult;
-use Ahmednour\StreamBackup\Downloaders\S3DownloadDriver;
 use Ahmednour\StreamBackup\Encryption\EncryptionFactory;
 use Ahmednour\StreamBackup\Enums\RestoreStatus;
 use Ahmednour\StreamBackup\Exceptions\PipelineException;
@@ -21,6 +21,7 @@ use Ahmednour\StreamBackup\Restore\RestoreDriverFactory;
 use Ahmednour\StreamBackup\Restore\SqlDumpParser;
 use Ahmednour\StreamBackup\Restore\TableRestorer;
 use Ahmednour\StreamBackup\Support\EncryptionKeyResolver;
+use Ahmednour\StreamBackup\Support\RestoreCancellation;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Support\Facades\Log;
 
@@ -73,7 +74,12 @@ final class RestorePipeline
     ) {
     }
 
-    public function run(RestoreContext $context, Backup $backup, ?callable $onProgress = null): RestoreResult
+    /**
+     * @param RestoreCancellation|null $cancellation Marked as deferred just
+     *  before a MySQL import starts. Requesting it from then on makes the
+     *  restorer roll back and throw PipelineCancelledException.
+     */
+    public function run(RestoreContext $context, Backup $backup, ?callable $onProgress = null, ?RestoreCancellation $cancellation = null): RestoreResult
     {
         Log::debug("[RestorePipeline] run() invoked for backup {$backup->id}.");
         $startTime = microtime(true);
@@ -155,6 +161,10 @@ final class RestorePipeline
             $restorer = $restoreDriver->restorer();
             if ($restorer instanceof TableRestorer && $parser instanceof SqlDumpParser) {
                 $restorer = $restorer->withDumpTimeZone($parser->dumpTimeZone());
+            }
+            if ($restorer instanceof TableRestorer && $cancellation !== null) {
+                $cancellation->defer();
+                $restorer = $restorer->withCancellation($cancellation);
             }
             $result = $restorer->restore(
                 $tableBlocks,

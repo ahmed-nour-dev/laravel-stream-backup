@@ -35,6 +35,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - **Re-queued backups stay on their own connection and queue** when all slots are busy, instead of moving to the app's default queue. ([#65](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/65))
 - **One backup can no longer run in two workers at once.** A job delivered a second time goes back to the queue until the first worker's lock expires. ([#65](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/65))
 - **MySQL credentials with special characters work.** Passwords containing `#` or a backslash, or with leading or trailing spaces, could fail with "Access denied". ([#69](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/69))
+- **A queue worker stops on `SIGTERM` again after it has run a backup or a restore.** The jobs left their own signal handler in place, so the worker ignored `SIGTERM` after a backup, and quit in the middle of the next job after a restore.
 - **A backup no longer hangs when the dump tool prints a lot of warnings before any data.** More than 64 KB on stderr blocked the dump until `timeouts.idle_timeout` ended the backup as stalled. The same applied to the compressor. Timeout errors now also include the end of what both processes wrote to stderr, and very long stderr output no longer uses up the worker's memory. ([#79](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/79))
 
 **MySQL restore**
@@ -42,6 +43,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - **Row data that contains the text `DEFINER=` is restored unchanged.** With `strip_definers` on (the default), that text and the word after it were deleted from rows if the same `INSERT` also contained words such as "create" and "view".
 - **Triggers that use a variable such as `@old_status` are no longer dropped without an error.**
 - **Tables with named `CHECK` constraints can be restored** on MySQL 8.0.16 and later with `atomic_restore` on. They failed with "Duplicate check constraint name".
+- **Stopping the worker during a restore no longer leaves `_sbr_*` tables behind.** On `SIGTERM`, the restore finishes the running statement, puts the original tables back, and is recorded as `Aborted`. Before, the worker quit at once, and the live tables could be missing or half loaded until they were renamed back by hand.
 - **With `atomic_restore` off, a failed restore no longer drops tables.** It deleted every table restored so far, and could delete a live table the dump had not replaced.
 - **Definers with a space in the name are stripped correctly.**
 - **Timestamps and rows with id `0` are restored unchanged.** The restore now uses the time zone recorded in the dump and `NO_AUTO_VALUE_ON_ZERO`. ([#58](https://github.com/ahmed-nour-dev/laravel-stream-backup/issues/58))
@@ -79,6 +81,7 @@ This release fixes several ways a backup could be reported as good when it wasn'
 - MySQL restores no longer run in strict SQL mode, the same as loading a dump with the `mysql` client. An invalid value in a hand-edited dump is now a warning, not an error.
 - A full PostgreSQL restore now fails if the target has a partition that isn't in the backup. Before, it deleted that partition. The error explains how to proceed.
 - To use the new MySQL options with an already published config file, add the two keys to it. See "Stored procedures, functions and events" in the README for the privileges. Without the routines privilege, `mysqldump` skips routines and still succeeds, so check your first backup.
+- A MySQL restore needs time to roll back when its worker is stopped. If you use Supervisor, raise `stopwaitsecs` (10 seconds by default) for the workers that run restores. A restore stopped this way now also fires `RestoreFailed` and fails its queue job.
 - A restore whose worker was killed is not started again by the queue. Run `backup:restore` again after checking the database.
 - Custom encryption drivers: `verifyMagicBytes()` should now throw `BackupVerificationException` for a corrupt object. Other exceptions still fail the backup, but `--clean` won't delete the object.
 - Code that builds or calls these classes without the container needs the new arguments: `BackupReconciler::__construct()` and `BackupCleanupJob::handle()` take a `RemoteObjectDeleter`, and `RunBackupJob::handle()` takes a cache repository (`Illuminate\Contracts\Cache\Repository`).
