@@ -70,12 +70,49 @@ class RunBackupJob implements ShouldQueue
     ): void {
         // SIGTERM handling: Supervisor sends SIGTERM on graceful stop. We
         // mark the backup as Aborted and let `finally` release the slot.
-        // Every way out of this method has to restore the worker's own handler.
         $aborted = false;
         $sigterm = new SigtermTrap(static function () use (&$aborted): void {
             $aborted = true;
         });
 
+        try {
+            $this->runBackup(
+                $pipeline,
+                $pathBuilder,
+                $semaphore,
+                $compression,
+                $dumperFactory,
+                $encryptionFactory,
+                $classifier,
+                $verifier,
+                $preflightChecker,
+                $config,
+                $cache,
+                $aborted,
+            );
+        } finally {
+            // Also makes the queue worker quit if SIGTERM arrived meanwhile.
+            $sigterm->restore();
+        }
+    }
+
+    /**
+     * @param bool $aborted Becomes true when SIGTERM arrives.
+     */
+    private function runBackup(
+        StreamPipeline $pipeline,
+        BackupPathBuilder $pathBuilder,
+        BackupSemaphore $semaphore,
+        CompressionDriver $compression,
+        DumperFactory $dumperFactory,
+        EncryptionFactory $encryptionFactory,
+        RetentionClassifier $classifier,
+        BackupVerifier $verifier,
+        PreflightChecker $preflightChecker,
+        Config $config,
+        CacheRepository $cache,
+        bool &$aborted,
+    ): void {
         // Independent of Laravel's queue $timeout (0/unlimited above):
         // a per-tenant BackupContext::$timeoutSeconds override wins over
         // the global stream-backup.timeouts.max_runtime default.
@@ -108,7 +145,6 @@ class RunBackupJob implements ShouldQueue
                 'retry_in_seconds' => $delay,
             ]);
             $this->release($delay);
-            $sigterm->restore();
             return;
         }
 
@@ -119,7 +155,6 @@ class RunBackupJob implements ShouldQueue
             $token = null; // Mutex contention: treat it like a busy slot.
         } catch (\Throwable $e) {
             $releaseRunLock();
-            $sigterm->restore();
             throw $e;
         }
 
@@ -131,7 +166,6 @@ class RunBackupJob implements ShouldQueue
                 ->onConnection($this->connection ?? $config->get('stream-backup.queue.connection', 'redis'))
                 ->onQueue($this->queue ?? $config->get('stream-backup.queue.queue', 'backups'))
                 ->delay(now()->addMinutes(5));
-            $sigterm->restore();
             return;
         }
 
@@ -343,7 +377,6 @@ class RunBackupJob implements ShouldQueue
         } finally {
             $semaphore->release($token);
             $releaseRunLock();
-            $sigterm->restore();
         }
     }
 }

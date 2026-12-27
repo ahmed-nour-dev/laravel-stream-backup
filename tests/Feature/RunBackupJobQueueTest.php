@@ -5,12 +5,17 @@ declare(strict_types=1);
 namespace Ahmednour\StreamBackup\Tests\Feature;
 
 use Ahmednour\StreamBackup\DTOs\BackupContext;
+use Ahmednour\StreamBackup\Enums\BackupStatus;
+use Ahmednour\StreamBackup\Events\BackupStarting;
 use Ahmednour\StreamBackup\Jobs\RunBackupJob;
 use Ahmednour\StreamBackup\Models\Backup;
 use Ahmednour\StreamBackup\Support\BackupSemaphore;
 use Ahmednour\StreamBackup\Tests\TestCase;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 
 /**
@@ -152,8 +157,53 @@ final class RunBackupJobQueueTest extends TestCase
             $this->fillSlots();
             $this->runJob(new RunBackupJob($this->context()));
             self::assertSame($worker, pcntl_signal_get_handler(SIGTERM), 'when all slots are busy');
+
+            $cache = new CacheRepository(new class () extends ArrayStore {
+                public function lock($name, $seconds = 0, $owner = null)
+                {
+                    throw new \RuntimeException('Cache is down.');
+                }
+            });
+            try {
+                $this->app->call([new RunBackupJob($this->context()), 'handle'], ['cache' => $cache]);
+                self::fail('Expected the cache failure.');
+            } catch (\RuntimeException $e) {
+                self::assertSame('Cache is down.', $e->getMessage());
+            }
+            self::assertSame($worker, pcntl_signal_get_handler(SIGTERM), 'when the cache fails');
         } finally {
             pcntl_signal(SIGTERM, $original);
         }
+    }
+
+    public function test_sigterm_during_a_backup_marks_it_as_aborted_and_reaches_the_worker(): void
+    {
+        if (! function_exists('pcntl_signal') || ! function_exists('posix_kill')) {
+            self::markTestSkipped('Requires the pcntl and posix extensions.');
+        }
+
+        $original = pcntl_signal_get_handler(SIGTERM);
+        $signals  = 0;
+        pcntl_signal(SIGTERM, static function () use (&$signals): void {
+            $signals++;
+        });
+
+        // Something has to end the backup after the signal: a failing listener.
+        Event::listen(BackupStarting::class, static function (): void {
+            posix_kill(getmypid(), SIGTERM);
+            throw new \RuntimeException('Stop here.');
+        });
+
+        try {
+            $this->runJob(new RunBackupJob($this->context()));
+            self::fail('Expected the listener to end the backup.');
+        } catch (\RuntimeException $e) {
+            self::assertSame('Stop here.', $e->getMessage());
+        } finally {
+            pcntl_signal(SIGTERM, $original);
+        }
+
+        self::assertSame(BackupStatus::Aborted, Backup::sole()->status);
+        self::assertSame(1, $signals);
     }
 }
