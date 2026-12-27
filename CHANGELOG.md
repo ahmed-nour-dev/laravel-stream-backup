@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## v1.10.0 (2026-12-27)
 
 This release fixes several ways a backup could be reported as good when it wasn't, or a restore could change or delete data without an error. MySQL backups can now include routines and events. There are no new migrations and no changed config defaults, but some behaviour changes, so read the upgrade notes.
 
